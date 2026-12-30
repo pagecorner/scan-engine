@@ -35,6 +35,29 @@ foreach(name
   add_test(NAME ${name} COMMAND engine_host_test ${name})
 endforeach()
 
+# The avision backend's reader thread. avision.c is compiled into the test,
+# from a system include directory so that only the test's own warnings count.
+add_executable(avision_reader_test avision_reader_test.c)
+target_include_directories(avision_reader_test SYSTEM PRIVATE ${SANE}/backend)
+target_compile_options(avision_reader_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(avision_reader_test PRIVATE sane_engine sane_common)
+
+# The names must match the table in avision_reader_test.c.
+foreach(name
+    page_ends_with_all_its_rows
+    command_failing_before_the_read_loop_ends_the_page
+    file_failing_before_the_read_loop_ends_the_page
+    rear_file_failing_before_the_read_loop_ends_the_page
+    failure_in_the_read_loop_ends_the_page
+    cancel_ends_a_reader_in_a_usb_transfer
+    cancel_before_the_first_rows_of_a_colour_page_ends_the_reader
+    cancel_ends_a_reader_that_waits_for_room_in_the_pipe
+    flipping_duplex_front_page_ends_with_all_its_rows
+    flipping_duplex_front_page_that_fails_ends
+    cancel_ends_a_flipping_duplex_front_page)
+  add_test(NAME avision_${name} COMMAND avision_reader_test ${name})
+endforeach()
+
 # ---- licence guards ------------------------------------------------------------
 
 # Configuring with a backend outside licensing/backend-allowlist.txt fails:

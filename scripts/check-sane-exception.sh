@@ -55,6 +55,18 @@ for entry in "${entries[@]}"; do
   exempt+=("$path")
 done
 
+# Whether the first argument is among the others. Not "printf | grep -q": grep
+# ends at the first match, and printf, if it is still writing, then fails the
+# pipeline under pipefail.
+is_among() {
+  local wanted=$1 item
+  shift
+  for item; do
+    [[ $item = "$wanted" ]] && return 0
+  done
+  return 1
+}
+
 # Prints the file an exemption's reason refers to, or nothing.
 reference_of() {
   local entry path kind other
@@ -72,7 +84,7 @@ for file in "${compiled[@]}"; do
   if grep -q "As a special exception" "$file"; then
     continue
   fi
-  if printf '%s\n' "${exempt[@]}" | grep -qxF "$relative"; then
+  if is_among "$relative" "${exempt[@]}"; then
     other=$(reference_of "$relative")
     if grep -q "GNU General Public License" "$file"; then
       echo "EXEMPT BUT UNDER THE GNU GPL: $relative" >&2
@@ -95,7 +107,7 @@ for file in "${compiled[@]}"; do
 done
 
 for relative in "${exempt[@]}"; do
-  if ! printf '%s\n' "${compiled[@]}" | grep -qxF "$sane/$relative"; then
+  if ! is_among "$sane/$relative" "${compiled[@]}"; then
     echo "STALE exemption, not compiled: $relative" >&2
     missing=1
   fi

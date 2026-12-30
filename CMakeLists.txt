@@ -13,6 +13,7 @@
 #                library
 #   engine_jni_check  host only: compiles the JNI glue against the JDK's jni.h
 #   engine_host_test  host only: drives the test backend through the Engine core
+#   avision_reader_test  host only: drives avision's reader thread over a USB stub
 cmake_minimum_required(VERSION 3.22)
 project(scan_engine C)
 

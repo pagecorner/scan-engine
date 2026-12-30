@@ -7521,12 +7521,10 @@ init_options (Avision_Scanner* s)
    to update any of the variables in the main process (in particular
    the scanner state cannot be updated).  */
 
-static int
-reader_process (void *data)
+/* PIPE_FP is the write end of the pipe. It is reader_process's to close. */
+static SANE_Status
+read_page (struct Avision_Scanner *s, FILE* pipe_fp)
 {
-  struct Avision_Scanner *s = (struct Avision_Scanner *) data;
-  int fd = s->write_fds;
-
   Avision_Device* dev = s->hw;
 
   SANE_Status status;
@@ -7535,7 +7533,7 @@ reader_process (void *data)
   sigset_t ignore_set;
   struct SIGACTION act;
 
-  FILE* fp;
+  FILE* fp = pipe_fp;
   FILE* fp_fd = 0; /* for ADF bottom offset truncating */
   FILE* rear_fp = 0; /* used to store the deinterlaced rear data */
   FILE* raw_fp = 0; /* used to write the RAW image data for debugging */
@@ -7567,9 +7565,9 @@ reader_process (void *data)
 
   /* the fat strip we currently puzzle together to perform software-colorpack
      and more */
-  uint8_t* stripe_data;
+  uint8_t* stripe_data = 0;
   /* the corrected output data */
-  uint8_t* out_data;
+  uint8_t* out_data = 0;
   /* interpolation output data, one line */
   uint8_t* ip_history = 0;
   uint8_t* ip_data = 0;
@@ -7617,10 +7615,6 @@ reader_process (void *data)
       deinterlace = LINE;
   }
 
-  fp = fdopen (fd, "w");
-  if (!fp)
-    return SANE_STATUS_NO_MEM;
-
   if (dev->adf_offset_compensation) {
     char duplex_offtmp_fname [] = "/tmp/avision-offtmp-XXXXXX";
 
@@ -7641,7 +7635,6 @@ reader_process (void *data)
     fp_fd = fp;
     fp = fdopen (fd, "w+");
     if (!fp) {
-      fclose(fp_fd);
       close(fd);
       return SANE_STATUS_NO_MEM;
     }
@@ -7658,7 +7651,8 @@ reader_process (void *data)
       if (status != SANE_STATUS_GOOD) {
 	DBG (1, "reader_process: reserve_unit failed: %s\n",
 	     sane_strstatus (status));
-	return status;
+	exit_status = status;
+	goto cleanup;
       }
 
       if (dev->hw->feature_type & AV_NO_START_SCAN) {
@@ -7669,7 +7663,8 @@ reader_process (void *data)
 	if (status != SANE_STATUS_GOOD) {
 	  DBG (1, "reader_process: start_scan failed: %s\n",
 	       sane_strstatus (status));
-	  return status;
+	  exit_status = status;
+	  goto cleanup;
 	}
       }
 
@@ -7679,7 +7674,8 @@ reader_process (void *data)
 	if (status != SANE_STATUS_GOOD) {
 	  DBG (1, "reader_process: send_acceleration_table failed: %s\n",
 	       sane_strstatus (status));
-	  return status;
+	  exit_status = status;
+	  goto cleanup;
 	}
       }
     }
@@ -7697,9 +7693,8 @@ reader_process (void *data)
 	rear_fp = fopen (s->duplex_rear_fname, "r");
       }
       if (! rear_fp) {
-	fclose (fp);
-	fclose (fp_fd);
-	return SANE_STATUS_IO_ERROR;
+	exit_status = SANE_STATUS_IO_ERROR;
+	goto cleanup;
       }
     }
 
@@ -7902,8 +7897,11 @@ reader_process (void *data)
 
       useful_bytes = stripe_fill;
 
-      if (color_mode_is_color (s->c_mode))
-	useful_bytes -= (unsigned int) (2 * s->avdimen.line_difference * s->avdimen.hw_bytes_per_line);
+      if (color_mode_is_color (s->c_mode)) {
+	unsigned int history = (unsigned int) (2 * s->avdimen.line_difference * s->avdimen.hw_bytes_per_line);
+	/* there is less when the scan is cancelled before the first read */
+	useful_bytes = useful_bytes > history ? useful_bytes - history : 0;
+      }
 
       DBG (3, "reader_process: useful_bytes %i\n", useful_bytes);
 
@@ -8388,16 +8386,17 @@ reader_process (void *data)
         if (status != SANE_STATUS_GOOD) {
           DBG (1, "reader_process: set scan window command failed: %s\n",
           sane_strstatus (status));
-          return status;
+          exit_status = status;
+          goto cleanup;
         }
       }
       /* We run in a separate process or thread.  In the latter case,
-         any change we make to s before the reader_process invocation
+         any change we make to s before the read_page invocation
          needs to be reverted. */
       SANE_Int lines = s->params.lines;
       s->page += 1;
       s->params.lines = -line;
-      exit_status = reader_process (s);
+      exit_status = read_page (s, pipe_fp);
       s->params.lines = lines;
       s->page -= 1;
     }
@@ -8406,14 +8405,14 @@ reader_process (void *data)
     *   spit out the page if an error was encountered...
     *   assuming the error won't prevent it.
     * } */
-  } else {
-    fclose (fp);
   }
+
+ cleanup:
   if (rear_fp)
     fclose (rear_fp);
 
-  if (fp_fd)
-    fclose(fp_fd);
+  if (fp_fd) /* then fp is the temp file */
+    fclose (fp);
 
   if (ip_data) free (ip_data);
   if (ip_history)
@@ -8425,6 +8424,26 @@ reader_process (void *data)
 
   DBG (3, "reader_process: returning success\n");
   return exit_status;
+}
+
+/* The entry point of the reader. The reader closes the pipe's write end here
+   and only here, once, however the page ended: a thread, unlike a child, does
+   not close it by ending, and sane_read waits until it is closed. */
+static int
+reader_process (void *data)
+{
+  struct Avision_Scanner *s = (struct Avision_Scanner *) data;
+  SANE_Status status;
+  FILE* pipe_fp = fdopen (s->write_fds, "w");
+
+  if (!pipe_fp) {
+    close (s->write_fds);
+    return SANE_STATUS_NO_MEM;
+  }
+
+  status = read_page (s, pipe_fp);
+  fclose (pipe_fp);
+  return status;
 }
 
 /* SANE callback to attach a SCSI device */
