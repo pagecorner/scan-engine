@@ -73,13 +73,20 @@ extern "C" {
                                   /** @hideinitializer*/
 #define ENTRY(name)     PASTE(PASTE(PASTE(sane_,BACKEND_NAME),_),name)
 
+#include <stdarg.h>
+
+/* Takes every message, whatever the debug level, and in builds with NDEBUG
+   too.  The program provides it.  */
+extern void sanei_debug_log
+  (int level, const char *be, const char *fmt, va_list ap);
+
 #ifdef NDEBUG
 
-extern void sanei_debug_ndebug (int level, const char *msg, ...);
+extern void sanei_debug_ndebug (const char *be, int level, const char *msg, ...);
 
 # define DBG_LEVEL	(0)
 # define DBG_INIT()
-# define DBG		sanei_debug_ndebug
+# define DBG(...)	sanei_debug_ndebug (STRINGIFY(BACKEND_NAME), __VA_ARGS__)
 # define IF_DBG(x)
 
 #else /* !NDEBUG */

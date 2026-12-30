@@ -67,4 +67,7 @@ internal object NativeEngine {
     @JvmStatic external fun cancel(handle: Long)
 
     @JvmStatic external fun close(handle: Long)
+
+    /** engine_log_to, which takes over [fd]. */
+    @JvmStatic external fun logTo(fd: Int)
 }

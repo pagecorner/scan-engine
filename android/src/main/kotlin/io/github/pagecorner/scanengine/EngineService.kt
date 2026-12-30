@@ -44,6 +44,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import java.io.FileDescriptor
 
 /**
  * The Engine: runs SANE backends for the app over [IEngine], in its own process (the manifest's
@@ -95,6 +96,11 @@ class EngineService : Service() {
                 open.pointer = null
             }
         }
+
+        // The Engine's log, asked for as Android asks any binder for its state. An app built against
+        // an Engine without it gets an empty dump. The caller's descriptor closes when this returns.
+        override fun dump(fd: FileDescriptor, args: Array<String>?) =
+            NativeEngine.logTo(ParcelFileDescriptor.dup(fd).detachFd())
     }
 
     /** Runs a native open into a new handle; on SANE_STATUS_GOOD, handle[0] is its number. */

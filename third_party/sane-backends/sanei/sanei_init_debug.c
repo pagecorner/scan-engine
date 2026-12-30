@@ -130,6 +130,15 @@ void
 sanei_debug_msg
   (int level, int max_level, const char *be, const char *fmt, va_list ap)
 {
+  va_list log;
+
+  va_copy (log, ap);
+  sanei_debug_log (level, be, fmt, log);
+  va_end (log);
+
+  /* A build with NDEBUG has the log only, also of a backend compiled
+     without it.  */
+#ifndef NDEBUG
   char *msg;
 
   if (max_level >= level)
@@ -169,12 +178,17 @@ sanei_debug_msg
 #endif
 
     }
+#endif /* !NDEBUG */
 }
 
 #ifdef NDEBUG
 void
-sanei_debug_ndebug (int level, const char *fmt, ...)
+sanei_debug_ndebug (const char *be, int level, const char *fmt, ...)
 {
-  /* this function is never called */
+  va_list ap;
+
+  va_start (ap, fmt);
+  sanei_debug_log (level, be, fmt, ap);
+  va_end (ap);
 }
 #endif

@@ -45,7 +45,11 @@ import io.github.pagecorner.scanengine.SaneOptionDescriptor;
 
 /** A handle is one open device for one Scan Job.  Every call but cancel
     comes from one thread at a time; close comes after streamPage returns.
-    Methods that return int return a SANE_Status.  */
+    Methods that return int return a SANE_Status.
+
+    The binder's own dump (IBinder.dump) hands the Engine a descriptor that
+    receives its log, one message per line, from then on until the Engine's
+    process ends (engine_log_to in engine.h).  */
 interface IEngine {
     /** Opens DEVICE of the backend called BACKEND.  On SANE_STATUS_GOOD,
         handle[0] is the new handle.  */

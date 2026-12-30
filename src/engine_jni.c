@@ -319,3 +319,11 @@ JNI (close) (JNIEnv *env, jclass cls, jlong handle)
   (void) cls;
   engine_close (handle_of (handle));
 }
+
+JNIEXPORT void JNICALL
+JNI (logTo) (JNIEnv *env, jclass cls, jint fd)
+{
+  (void) env;
+  (void) cls;
+  engine_log_to (fd);
+}

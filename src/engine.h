@@ -126,6 +126,21 @@ void engine_cancel (engine_handle *handle);
 /* Closes the device, and its USB fd if it has one, and frees HANDLE.  */
 void engine_close (engine_handle *handle);
 
+/* The log.
+
+   Hands FD, the write end of the app's pipe, to the Engine, which owns it
+   from then on, in place of the one before.  Until the process ends, every
+   message of level 0 or 1 that the Engine, a backend or a sanei module
+   writes with DBG goes to it as one line, "<name>: <message>", of at most
+   ENGINE_LOG_LINE_SIZE bytes, in every build type.  Those are errors and a
+   few facts about the device, never Page data, which backends dump only at
+   higher levels.  A line that finds the pipe full is dropped: the
+   Engine never waits for the log's reader.  */
+#define ENGINE_LOG_LEVEL 1
+#define ENGINE_LOG_LINE_SIZE 1024
+
+void engine_log_to (int fd);
+
 /* The Page stream.
 
    engine_stream_page scans one Page from an open handle and writes it to FD

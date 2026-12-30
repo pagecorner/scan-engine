@@ -46,9 +46,8 @@
 #include "engine.h"
 #include "sane/sanei_usb.h"
 
-/* The Engine's own refusals go where the backends' debug output goes, at
-   level 0: to logcat under the tag "engine" in debug builds, nowhere under
-   NDEBUG.  */
+/* The Engine's own refusals go where the backends' messages go, at level 0:
+   to the app's log, and in debug builds to logcat under the tag "engine".  */
 #define BACKEND_NAME engine
 #include "sane/sanei_debug.h"
 

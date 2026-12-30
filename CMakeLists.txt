@@ -86,7 +86,7 @@ target_link_libraries(sane_common INTERFACE usb jpeg)
 add_library(sane_engine STATIC
   ${SANE}/sanei/sanei_usb.c ${SANE}/sanei/sanei_config.c ${SANE}/sanei/sanei_init_debug.c
   ${SANE}/sanei/sanei_constrain_value.c ${SANE}/sanei/sanei_thread.c ${SANE}/sanei/sanei_jpeg.c
-  ${SANE}/backend/sane_strstatus.c src/engine_conf.c)
+  ${SANE}/backend/sane_strstatus.c src/engine_conf.c src/engine_log.c)
 target_include_directories(sane_engine PUBLIC ${SANE}/include)
 # The linked backends' confs, which sanei_config_open serves from memory.
 engine_write_conf_list(${SANE} ${CMAKE_CURRENT_BINARY_DIR}/generated/engine_conf_list.h)
@@ -111,6 +111,12 @@ if(TARGET backend_pixma)
   target_sources(backend_pixma PRIVATE ${PIXMA_GEN}/pixma_sane_options.h ${PIXMA_GEN}/pixma_sane_options.c)
   set_source_files_properties(${PIXMA_GEN}/pixma_sane_options.c PROPERTIES HEADER_FILE_ONLY ON)
   target_include_directories(backend_pixma PRIVATE ${SANE}/backend/pixma ${PIXMA_GEN})
+  # pixma alone compiles its messages out under NDEBUG, so it is built without
+  # it and its errors reach the log of a release build too. Its network half,
+  # which sane_open runs, gets NDEBUG in every build type: those messages name
+  # a scanner's address and serial number.
+  target_compile_options(backend_pixma PRIVATE -UNDEBUG)
+  set_source_files_properties(${SANE}/backend/pixma/pixma_bjnp.c PROPERTIES COMPILE_OPTIONS -DNDEBUG)
 endif()
 
 # ---- engine: backend table + Page stream -------------------------------------

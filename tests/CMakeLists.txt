@@ -27,7 +27,11 @@ foreach(name
     usb_fd_stays_open_until_its_handle_closes
     usb_fd_is_closed_when_no_device_opens
     usb_open_without_an_fd_is_refused_and_leaves_usb_free
-    second_usb_handle_is_busy_until_the_first_closes)
+    second_usb_handle_is_busy_until_the_first_closes
+    log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page
+    log_message_is_one_whole_line_that_leaves_errno_alone
+    log_that_nobody_reads_never_holds_the_engine
+    a_second_log_takes_the_place_of_the_first)
   add_test(NAME ${name} COMMAND engine_host_test ${name})
 endforeach()
 

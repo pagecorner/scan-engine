@@ -45,6 +45,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,10 @@
 #include "sane/saneopts.h"
 #include "sane/sanei_config.h"
 #include "sane/sanei_thread.h"
+/* Only for the declaration of sanei_debug_log.  */
+#define BACKEND_NAME engine_host_test
+#define DEBUG_DECLARE_ONLY
+#include "sane/sanei_debug.h"
 
 static int failures;
 
@@ -933,6 +938,151 @@ second_usb_handle_is_busy_until_the_first_closes (void)
   close (third.seen);
 }
 
+/* ---- the log ---------------------------------------------------------------- */
+
+/* A pipe that stands in for the app's end of the log.  */
+typedef struct
+{
+  int fd;   /* for engine_log_to, which owns it from then on */
+  int seen; /* the read end, which never blocks */
+} log_stand_in;
+
+static log_stand_in
+new_log (void)
+{
+  log_stand_in log;
+  int fds[2];
+  if (pipe (fds) != 0)
+    exit (1);
+  fcntl (fds[0], F_SETFL, O_NONBLOCK);
+  log.seen = fds[0];
+  log.fd = fds[1];
+  return log;
+}
+
+/* What was logged since the last call, as a string; at most 1 MB.  */
+static const char *
+logged (log_stand_in log)
+{
+  static char text[1024 * 1024];
+  size_t length = 0;
+  ssize_t n;
+  while ((n = read (log.seen, text + length, sizeof text - 1 - length)) > 0)
+    length += (size_t) n;
+  text[length] = '\0';
+  return text;
+}
+
+static void
+check_logged (log_stand_in log, const char *expected)
+{
+  const char *text = logged (log);
+  if (strcmp (text, expected) != 0)
+    fprintf (stderr, "logged:\n%s\nexpected:\n%s\n", text, expected);
+  CHECK (strcmp (text, expected) == 0);
+}
+
+/* Logs as the sane-backends file called BE does.  */
+static void
+log_as (const char *be, int level, const char *format, ...)
+{
+  va_list ap;
+  va_start (ap, format);
+  sanei_debug_log (level, be, format, ap);
+  va_end (ap);
+}
+
+static void
+log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page (void)
+{
+  log_stand_in log = new_log ();
+  engine_handle *h = NULL;
+  page_reader r;
+
+  /* The first open logs the test backend's version.  */
+  open_test_scanner ();
+  engine_log_to (log.fd);
+  set_100_pixel_square ();
+  CHECK_EQ (stream_page (&r, -1), SANE_STATUS_GOOD);
+  close_test_scanner ();
+  check_logged (log, "");
+
+  CHECK_EQ (engine_open ("genesys", "0", &h), SANE_STATUS_INVAL);
+  CHECK_EQ (engine_open ("test", "nowhere", &h), SANE_STATUS_INVAL);
+  check_logged (log, "engine: engine_open: no backend genesys\n"
+                     "test: sane_open: device `nowhere' not found\n");
+  close (log.seen);
+}
+
+static void
+log_message_is_one_whole_line_that_leaves_errno_alone (void)
+{
+  log_stand_in log = new_log ();
+  char longest[3000];
+  const char *text;
+
+  engine_log_to (log.fd);
+  errno = ENODEV;
+  log_as ("sanei_usb", 1, "two\nlines, %d\n", 2);
+  CHECK_EQ (errno, ENODEV);
+  log_as ("sanei_usb", 0, "no line end");
+  log_as ("sanei_usb", 1, "\n");
+  check_logged (log, "sanei_usb: two lines, 2\nsanei_usb: no line end\n");
+
+  memset (longest, 'x', sizeof longest - 1);
+  longest[sizeof longest - 1] = '\0';
+  log_as ("test", 1, "%s", longest);
+  text = logged (log);
+  CHECK_EQ (strlen (text), 1024);
+  CHECK (strchr (text, '\n') == text + 1023);
+  close (log.seen);
+}
+
+static void
+log_that_nobody_reads_never_holds_the_engine (void)
+{
+  static const char line[] = "engine: engine_open: no backend genesys\n";
+  log_stand_in log = new_log ();
+  engine_handle *h = NULL;
+  const char *text;
+  int i, lines = 0;
+
+  /* Far more than a pipe holds.  */
+  engine_log_to (log.fd);
+  for (i = 0; i < 10000; i++)
+    CHECK_EQ (engine_open ("genesys", "0", &h), SANE_STATUS_INVAL);
+  for (text = logged (log); strncmp (text, line, strlen (line)) == 0;
+       text += strlen (line))
+    lines++;
+  CHECK (lines > 100 && lines < 10000);
+  CHECK_EQ (strlen (text), 0);
+
+  /* What comes once it is read again is logged again.  */
+  engine_open ("genesys", "0", &h);
+  check_logged (log, line);
+
+  /* An app that died has closed its end.  */
+  close (log.seen);
+  CHECK_EQ (engine_open ("genesys", "0", &h), SANE_STATUS_INVAL);
+}
+
+static void
+a_second_log_takes_the_place_of_the_first (void)
+{
+  log_stand_in first = new_log ();
+  log_stand_in second = new_log ();
+  char byte;
+
+  engine_log_to (first.fd);
+  engine_log_to (second.fd);
+  log_as ("test", 0, "here");
+  check_logged (second, "test: here\n");
+  /* The Engine has let go of the first: its reader sees the end.  */
+  CHECK_EQ (read (first.seen, &byte, 1), 0);
+  close (first.seen);
+  close (second.seen);
+}
+
 static const struct
 {
   const char *name;
@@ -976,6 +1126,14 @@ static const struct
     usb_open_without_an_fd_is_refused_and_leaves_usb_free },
   { "second_usb_handle_is_busy_until_the_first_closes",
     second_usb_handle_is_busy_until_the_first_closes },
+  { "log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page",
+    log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page },
+  { "log_message_is_one_whole_line_that_leaves_errno_alone",
+    log_message_is_one_whole_line_that_leaves_errno_alone },
+  { "log_that_nobody_reads_never_holds_the_engine",
+    log_that_nobody_reads_never_holds_the_engine },
+  { "a_second_log_takes_the_place_of_the_first",
+    a_second_log_takes_the_place_of_the_first },
 };
 
 int
