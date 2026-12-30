@@ -7510,6 +7510,27 @@ init_options (Avision_Scanner* s)
   return SANE_STATUS_GOOD;
 }
 
+/* Open a temporary file in $TMPDIR, or in /tmp. Its name is deleted at once:
+   nothing is left behind however the process ends. */
+static int
+open_temp_file (void)
+{
+  const char* dir = getenv ("TMPDIR");
+  char fname [PATH_MAX];
+  int fd;
+
+  snprintf (fname, sizeof (fname), "%s/avision-XXXXXX",
+	    dir && *dir ? dir : "/tmp");
+  fd = mkstemp (fname);
+  if (fd == -1)
+    DBG (1, "open_temp_file: failed to create a temporary file: %s\n",
+	 strerror (errno));
+  else if (unlink (fname) == -1)
+    DBG (1, "open_temp_file: failed to delete the temporary file's name: %s\n",
+	 strerror (errno));
+  return fd;
+}
+
 /* This function is executed as a child process. The reason this is
    executed as a subprocess is because some (most?) generic SCSI
    interfaces block a SCSI request until it has completed. With a
@@ -7616,20 +7637,9 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
   }
 
   if (dev->adf_offset_compensation) {
-    char duplex_offtmp_fname [] = "/tmp/avision-offtmp-XXXXXX";
-
-    int fd = mkstemp(duplex_offtmp_fname);
-    if (fd == -1) {
-      DBG (1, "reader_process: failed to generate temporary fname for ADF offset compensation temp file\n");
+    int fd = open_temp_file ();
+    if (fd == -1)
       return SANE_STATUS_NO_MEM;
-    }
-    DBG (1, "reader_process: temporary fname for ADF offset compensation temp file: %s\n",
-         duplex_offtmp_fname);
-
-    if (unlink(duplex_offtmp_fname) == -1) {
-      DBG(1, "reader_process: failed to delete temporary file prior to use: %s\n", duplex_offtmp_fname);
-      // continue though.
-    }
 
     DBG (3, "reader_process: redirecting output data to temp file for ADF offset compensation.\n");
     fp_fd = fp;
@@ -7684,15 +7694,22 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
   if (deinterlace != NONE ||
      (dev->hw->feature_type & AV_ADF_FLIPPING_DUPLEX && s->source_mode == AV_ADF_DUPLEX && !(s->page % 2)))
     {
-      if (!s->duplex_rear_valid) { /* create new file for writing */
+      /* The file has no name to open it by. The copy of its descriptor, which
+	 fclose closes, shares the position with the original. */
+      int fd = dup (s->duplex_rear_fd);
+      lseek (fd, 0, SEEK_SET);
+      if (!s->duplex_rear_valid) { /* empty the file for writing */
 	DBG (3, "reader_process: opening duplex rear file for writing.\n");
-	rear_fp = fopen (s->duplex_rear_fname, "w");
+	if (ftruncate (fd, 0) == 0)
+	  rear_fp = fdopen (fd, "w");
       }
       else { /* open saved rear data */
 	DBG (3, "reader_process: opening duplex rear file for reading.\n");
-	rear_fp = fopen (s->duplex_rear_fname, "r");
+	rear_fp = fdopen (fd, "r");
       }
       if (! rear_fp) {
+	if (fd != -1)
+	  close (fd);
 	exit_status = SANE_STATUS_IO_ERROR;
 	goto cleanup;
       }
@@ -8758,6 +8775,7 @@ sane_open (SANE_String_Const devicename, SANE_Handle *handle)
 
   sanei_thread_initialize (s->reader_pid);
   s->read_fds = -1;
+  s->duplex_rear_fd = -1;
 
   s->hw = dev;
 
@@ -8842,19 +8860,11 @@ sane_open (SANE_String_Const devicename, SANE_Handle *handle)
 
   if (dev->inquiry_duplex_interlaced || dev->scanner_type == AV_FILM ||
       dev->hw->feature_type & AV_ADF_FLIPPING_DUPLEX) {
-    /* Might need at least *DOS (Windows flavour and OS/2) portability fix
-       However, I was told Cygwin (et al.) takes care of it. */
-
-    /* Create the file but close the fd. It is not used to open the file later. :( */
-    strncpy(s->duplex_rear_fname, "/tmp/avision-rear-XXXXXX", PATH_MAX);
-
-    int fd = mkstemp(s->duplex_rear_fname);
-    if (fd == -1) {
-      DBG (1, "sane_open: failed to generate temporary fname for duplex scans\n");
+    s->duplex_rear_fd = open_temp_file ();
+    if (s->duplex_rear_fd == -1) {
+      sane_close (s);
       return SANE_STATUS_NO_MEM;
     }
-    DBG (1, "sane_open: temporary fname for duplex scans: %s\n", s->duplex_rear_fname);
-    close(fd);
   }
 
   /* calibrate film scanners, as this must be done without the
@@ -8872,6 +8882,7 @@ sane_open (SANE_String_Const devicename, SANE_Handle *handle)
       if (status != SANE_STATUS_GOOD) {
 	DBG (1, "sane_open: set scan window command failed: %s\n",
 	     sane_strstatus (status));
+	sane_close (s);
 	return status;
       }
 
@@ -8881,6 +8892,7 @@ sane_open (SANE_String_Const devicename, SANE_Handle *handle)
 	  if (status != SANE_STATUS_GOOD) {
 	    DBG (1, "sane_open: perform calibration failed: %s\n",
 		 sane_strstatus (status));
+	    sane_close (s);
 	    return status;
 	  }
 	}
@@ -8945,10 +8957,8 @@ sane_close (SANE_Handle handle)
   if (s->background_raster)
     free (s->background_raster);
 
-  if (*(s->duplex_rear_fname)) {
-    unlink (s->duplex_rear_fname);
-    *(s->duplex_rear_fname) = 0;
-  }
+  if (s->duplex_rear_fd != -1)
+    close (s->duplex_rear_fd);
 
   free (handle);
 }

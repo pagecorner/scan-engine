@@ -44,6 +44,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.Os
 import java.io.FileDescriptor
 
 /**
@@ -115,6 +116,13 @@ class EngineService : Service() {
 
     private fun pointer(handle: Int): Long =
         synchronized(handles) { handles[handle]?.pointer } ?: throw IllegalArgumentException("No handle $handle")
+
+    // Where the backends make their temporary files: an app has no /tmp to write to. Android sets
+    // this itself only from version 13 on.
+    override fun onCreate() {
+        super.onCreate()
+        Os.setenv("TMPDIR", cacheDir.path, true)
+    }
 
     override fun onBind(intent: Intent): IBinder = binder
 

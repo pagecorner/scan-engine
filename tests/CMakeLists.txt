@@ -35,7 +35,7 @@ foreach(name
   add_test(NAME ${name} COMMAND engine_host_test ${name})
 endforeach()
 
-# The avision backend's reader thread. avision.c is compiled into the test,
+# The avision backend's reader thread and temporary files. avision.c is compiled into the test,
 # from a system include directory so that only the test's own warnings count.
 add_executable(avision_reader_test avision_reader_test.c)
 target_include_directories(avision_reader_test SYSTEM PRIVATE ${SANE}/backend)
@@ -54,7 +54,13 @@ foreach(name
     cancel_ends_a_reader_that_waits_for_room_in_the_pipe
     flipping_duplex_front_page_ends_with_all_its_rows
     flipping_duplex_front_page_that_fails_ends
-    cancel_ends_a_flipping_duplex_front_page)
+    cancel_ends_a_flipping_duplex_front_page
+    two_sided_scanner_scans_both_sides_without_tmp
+    every_kind_that_needs_a_temporary_file_opens_without_tmp
+    scanner_that_gets_no_temporary_file_is_closed_again
+    film_scanner_that_fails_to_calibrate_is_closed_again
+    cancelled_two_sided_scan_leaves_no_temporary_file
+    killed_two_sided_scan_leaves_no_temporary_file)
   add_test(NAME avision_${name} COMMAND avision_reader_test ${name})
 endforeach()
 

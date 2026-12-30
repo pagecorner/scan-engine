@@ -567,7 +567,7 @@ typedef struct Avision_Scanner
   Avision_Dimensions avdimen;   /* scan window - detailed internals */
 
   /* Internal data for duplex scans */
-  char duplex_rear_fname [PATH_MAX];
+  int duplex_rear_fd;		/* temporary file, -1: none */
   SANE_Bool duplex_rear_valid;
 
   color_mode c_mode;
