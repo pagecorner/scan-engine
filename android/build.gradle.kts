@@ -1,4 +1,4 @@
-// scan-engine-android: Android library module that builds libengine.so.
+// scan-engine: Android library module that builds libengine.so.
 // Copyright (C) 2026 Petar Popov
 // GPL-2.0-or-later with the SANE exception; see README.md and COPYING.
 //

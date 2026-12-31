@@ -1,4 +1,4 @@
-/* scan-engine-android
+/* scan-engine
    Copyright (C) 2026 Petar Popov
 
    JNI glue between the Engine's Service and the Engine core.

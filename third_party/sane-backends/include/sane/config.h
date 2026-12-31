@@ -1,7 +1,7 @@
 /* sane - Scanner Access Now Easy.
    Copyright (C) 2026 Petar Popov
 
-   Hand-written configuration header for the scan-engine-android CMake build.
+   Hand-written configuration header for the scan-engine CMake build.
    It replaces the header that autoheader and configure generate in an
    upstream build, and serves both Android (bionic) and the Linux host build
    (glibc).

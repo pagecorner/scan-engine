@@ -1,4 +1,4 @@
-/* scan-engine-android
+/* scan-engine
    Copyright (C) 2026 Petar Popov
 
    Engine core: the SANE backends linked into the Engine and the Page

@@ -1,4 +1,4 @@
-/* scan-engine-android
+/* scan-engine
    Copyright (C) 2026 Petar Popov
 
    Engine core: backend table, handles and Page stream.

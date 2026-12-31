@@ -1,5 +1,5 @@
 config.h.in
 config.h
 stamp-h1
-# scan-engine-android: hand-written, not generated
+# scan-engine: hand-written, not generated
 !config.h

@@ -1,4 +1,4 @@
-# scan-engine-android: generates pixma_sane_options.[ch] from pixma.c, as the
+# scan-engine: generates pixma_sane_options.[ch] from pixma.c, as the
 # upstream Makefile.am does. Run with cmake -P.
 # Copyright (C) 2026 Petar Popov
 # GPL-2.0-or-later with the SANE exception; see README.md and COPYING.

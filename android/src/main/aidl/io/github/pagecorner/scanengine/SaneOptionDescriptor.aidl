@@ -1,4 +1,4 @@
-/* scan-engine-android
+/* scan-engine
    Copyright (C) 2026 Petar Popov
 
    A SANE_Option_Descriptor as it crosses the binder.

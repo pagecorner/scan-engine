@@ -1,4 +1,4 @@
-# scan-engine-android
+# scan-engine
 
 A port of [sane-backends](https://gitlab.com/sane-project/backends) to Android. It drives USB scanners from an app's own process over a USB file descriptor that Android's USB host API hands to the app, with no root and no `/dev/bus/usb` access.
 
@@ -118,7 +118,9 @@ The first commit imports the three upstream trees unchanged, so `git log -p thir
 
 The Engine is consumed by a proprietary Android app as the git submodule `engine/`, built in the app's Gradle build. A change reaches the app in this order:
 
-1. Change, build and test it here, on a branch of this repository, and get it onto `main` here.
-2. Move the app's submodule pointer to that commit, in the app repository. This repository squash-merges pull requests, so the commit is the squashed one on `main`, not the branch commit.
+1. Change, build and test it in the app's checkout of this repository, as one commit on top of `main` here (an upstream import is a commit of its own), and point the app's submodule at it.
+2. Landing the app's branch runs `mise run ci` here and pushes the commit to `main` here, then lands the app. CI on GitHub runs after that, on a clean machine.
+
+`main` is the only branch, there are no merge commits, and pull requests are switched off. A commit's author and committer use the project's public mailbox, `petar.popov.apps@gmail.com`, and commits are not signed. A release tag is a plain, unsigned one (`git tag --no-sign <name> <commit>`), which carries no name or address.
 
 Every new source file starts with the notice in `src/engine.h`: GPL-2.0-or-later with the SANE exception and a copyright line. Build scripts carry the one-line notice used in `CMakeLists.txt`. This repository is public: its commits, comments and docs name no product or company.

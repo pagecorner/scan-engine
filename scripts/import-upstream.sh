@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scan-engine-android: replaces a vendored tree with an upstream release.
+# scan-engine: replaces a vendored tree with an upstream release.
 # Copyright (C) 2026 Petar Popov
 # GPL-2.0-or-later with the SANE exception; see README.md and COPYING.
 #

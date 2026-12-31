@@ -1,4 +1,4 @@
-/* scan-engine-android
+/* scan-engine
    Copyright (C) 2026 Petar Popov
 
    Template for the list of backends linked into the Engine.  CMake writes

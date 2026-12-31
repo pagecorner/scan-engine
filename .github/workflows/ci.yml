@@ -1,11 +1,10 @@
-# scan-engine-android: host build, host tests and licence guards.
+# scan-engine: host build, host tests and licence guards.
 # Copyright (C) 2026 Petar Popov
 # GPL-2.0-or-later with the SANE exception; see README.md and COPYING.
 name: CI
 
 on:
   push:
-  pull_request:
 
 jobs:
   host:

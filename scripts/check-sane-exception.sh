@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scan-engine-android: fails when a compiled sane-backends file lacks the SANE
+# scan-engine: fails when a compiled sane-backends file lacks the SANE
 # exception.
 # Copyright (C) 2026 Petar Popov
 # GPL-2.0-or-later with the SANE exception; see README.md and COPYING.

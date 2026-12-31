@@ -1,4 +1,4 @@
-# scan-engine-android: host tests, run by CTest.
+# scan-engine: host tests, run by CTest.
 # Copyright (C) 2026 Petar Popov
 # GPL-2.0-or-later with the SANE exception; see README.md and COPYING.
 

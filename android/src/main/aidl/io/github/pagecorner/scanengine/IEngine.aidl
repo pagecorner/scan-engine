@@ -1,4 +1,4 @@
-/* scan-engine-android
+/* scan-engine
    Copyright (C) 2026 Petar Popov
 
    The Engine's binder contract.  It carries SANE shapes only: status codes,

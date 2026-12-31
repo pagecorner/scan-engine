@@ -1,4 +1,4 @@
-# scan-engine-android: the SANE backends linked into the Engine.
+# scan-engine: the SANE backends linked into the Engine.
 # Copyright (C) 2026 Petar Popov
 # GPL-2.0-or-later with the SANE exception; see README.md and COPYING.
 #

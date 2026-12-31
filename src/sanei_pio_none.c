@@ -1,4 +1,4 @@
-/* scan-engine-android
+/* scan-engine
    Copyright (C) 2026 Petar Popov
 
    sanei_pio without a parallel port: a phone has none.  hp opens a

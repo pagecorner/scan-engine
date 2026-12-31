@@ -1,4 +1,4 @@
-# scan-engine-android: self-test of scripts/check-sane-exception.sh.
+# scan-engine: self-test of scripts/check-sane-exception.sh.
 # Copyright (C) 2026 Petar Popov
 # GPL-2.0-or-later with the SANE exception; see README.md and COPYING.
 #
