@@ -29,11 +29,13 @@ if(ENGINE_WITH_TEST_BACKEND AND NOT "test" IN_LIST ENGINE_BACKENDS)
   list(APPEND ENGINE_BACKENDS test)
 endif()
 
-# Sources per backend, relative to sane-backends/backend.
+# Sources per backend, relative to sane-backends/backend. pixma's list lacks
+# pixma/pixma_bjnp.c, its network half: CMakeLists.txt adds
+# src/pixma_bjnp_none.c in its place.
 set(ENGINE_BACKEND_pixma_SOURCES
   pixma/pixma.c pixma/pixma_io_sanei.c pixma/pixma_common.c
   pixma/pixma_mp150.c pixma/pixma_mp730.c pixma/pixma_mp750.c
-  pixma/pixma_mp800.c pixma/pixma_imageclass.c pixma/pixma_bjnp.c)
+  pixma/pixma_mp800.c pixma/pixma_imageclass.c)
 set(ENGINE_BACKEND_avision_SOURCES avision.c)
 set(ENGINE_BACKEND_plustek_SOURCES plustek.c)
 set(ENGINE_BACKEND_fujitsu_SOURCES fujitsu.c)

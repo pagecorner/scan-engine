@@ -51,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -59,6 +60,7 @@
 #include "sane/saneopts.h"
 #include "sane/sanei_config.h"
 #include "sane/sanei_thread.h"
+#include "sane/sanei_usb.h"
 /* Only for the declaration of sanei_debug_log.  */
 #define BACKEND_NAME engine_host_test
 #define DEBUG_DECLARE_ONLY
@@ -899,6 +901,93 @@ usb_fd_is_closed_when_no_device_opens (void)
   close (no_device.seen);
 }
 
+/* A scanner of pixma's device list, 04a9:173a, at the USB port, for the test
+   that attaches it.  The linker sends the linked code's calls of these
+   functions here (--wrap in CMakeLists.txt).  pixma opens this one without a
+   command to it: it only asks for the device descriptor, which here names no
+   serial number.  */
+static int pixma_scanner_attached;
+static int network_sockets; /* asked for by the linked code */
+
+SANE_Status __real_sanei_usb_find_devices (SANE_Int, SANE_Int,
+                                           SANE_Status (*) (SANE_String_Const));
+SANE_Status
+__wrap_sanei_usb_find_devices (SANE_Int vendor, SANE_Int product,
+                               SANE_Status (*attach) (SANE_String_Const))
+{
+  if (!pixma_scanner_attached)
+    return __real_sanei_usb_find_devices (vendor, product, attach);
+  if (vendor != 0x04a9 || product != 0x173a)
+    return SANE_STATUS_GOOD;
+  return attach ("pixma-scanner");
+}
+
+SANE_Status __real_sanei_usb_open (SANE_String_Const, SANE_Int *);
+SANE_Status
+__wrap_sanei_usb_open (SANE_String_Const name, SANE_Int *dn)
+{
+  if (!pixma_scanner_attached)
+    return __real_sanei_usb_open (name, dn);
+  if (strcmp (name, "pixma-scanner") != 0)
+    return SANE_STATUS_INVAL;
+  *dn = 0;
+  return SANE_STATUS_GOOD;
+}
+
+SANE_Status __real_sanei_usb_control_msg (SANE_Int, SANE_Int, SANE_Int,
+                                          SANE_Int, SANE_Int, SANE_Int,
+                                          SANE_Byte *);
+SANE_Status
+__wrap_sanei_usb_control_msg (SANE_Int dn, SANE_Int type, SANE_Int request,
+                              SANE_Int value, SANE_Int index, SANE_Int length,
+                              SANE_Byte *data)
+{
+  if (!pixma_scanner_attached)
+    return __real_sanei_usb_control_msg (dn, type, request, value, index,
+                                         length, data);
+  memset (data, 0, (size_t) length);
+  return SANE_STATUS_GOOD;
+}
+
+void __real_sanei_usb_close (SANE_Int);
+void
+__wrap_sanei_usb_close (SANE_Int dn)
+{
+  if (!pixma_scanner_attached)
+    __real_sanei_usb_close (dn);
+}
+
+/* No test sends anything to the network: every socket is counted and refused,
+   but libusb's netlink one, on which the kernel tells of USB devices.
+   pixma_bjnp.c asks for one for each interface except the loopback, so on a
+   host without any other this counts none; NoNetworkGuard.cmake does not
+   depend on that.  */
+int __real_socket (int, int, int);
+int
+__wrap_socket (int domain, int type, int protocol)
+{
+  if (domain == AF_NETLINK)
+    return __real_socket (domain, type, protocol);
+  network_sockets++;
+  errno = EACCES;
+  return -1;
+}
+
+static void
+opening_a_usb_pixma_asks_for_no_network_socket (void)
+{
+  usb_stand_in usb = new_usb_stand_in ();
+  engine_handle *h = NULL;
+
+  pixma_scanner_attached = 1;
+  CHECK_EQ (engine_open_usb ("pixma", usb.fd, &h), SANE_STATUS_GOOD);
+  if (h)
+    engine_close (h);
+  pixma_scanner_attached = 0;
+  CHECK_EQ (network_sockets, 0);
+  close (usb.seen);
+}
+
 static void
 usb_open_without_an_fd_is_refused_and_leaves_usb_free (void)
 {
@@ -1122,6 +1211,8 @@ static const struct
     usb_fd_stays_open_until_its_handle_closes },
   { "usb_fd_is_closed_when_no_device_opens",
     usb_fd_is_closed_when_no_device_opens },
+  { "opening_a_usb_pixma_asks_for_no_network_socket",
+    opening_a_usb_pixma_asks_for_no_network_socket },
   { "usb_open_without_an_fd_is_refused_and_leaves_usb_free",
     usb_open_without_an_fd_is_refused_and_leaves_usb_free },
   { "second_usb_handle_is_busy_until_the_first_closes",

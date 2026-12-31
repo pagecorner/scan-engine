@@ -5,6 +5,10 @@
 add_executable(engine_host_test engine_host_test.c)
 target_compile_options(engine_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(engine_host_test PRIVATE engine Threads::Threads)
+# The test puts a scanner at the USB port and counts network sockets.
+foreach(function socket sanei_usb_find_devices sanei_usb_open sanei_usb_control_msg sanei_usb_close)
+  target_link_options(engine_host_test PRIVATE LINKER:--wrap=${function})
+endforeach()
 
 # One CTest test per host test; the names must match the table in
 # engine_host_test.c.
@@ -26,6 +30,7 @@ foreach(name
     linked_backends_read_their_upstream_conf
     usb_fd_stays_open_until_its_handle_closes
     usb_fd_is_closed_when_no_device_opens
+    opening_a_usb_pixma_asks_for_no_network_socket
     usb_open_without_an_fd_is_refused_and_leaves_usb_free
     second_usb_handle_is_busy_until_the_first_closes
     log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page
@@ -93,6 +98,15 @@ add_test(NAME notice_guard_rejects_engine_sources_without_the_exception
   COMMAND ${CMAKE_COMMAND} -DGUARD=${PROJECT_SOURCE_DIR}/scripts/check-licence-notices.sh
           -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/notice-guard
           -P ${CMAKE_CURRENT_SOURCE_DIR}/guards/LicenceNoticeGuardTest.cmake)
+
+# ---- network guard -------------------------------------------------------------
+
+# No C code linked into the Engine can reach the network, whichever backend runs.
+set(linked $<TARGET_FILE:engine> $<TARGET_FILE:sane_engine> $<TARGET_FILE:usb> $<TARGET_FILE:jpeg>
+    $<TARGET_OBJECTS:engine_jni_check>)
+add_test(NAME linked_code_has_no_way_to_the_network
+  COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} "-DFILES=$<JOIN:${linked},$<SEMICOLON>>"
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/guards/NoNetworkGuard.cmake)
 
 # A hang fails its test instead of holding the run: every test above runs in
 # about 2 s or less.
