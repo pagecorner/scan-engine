@@ -1,7 +1,8 @@
 /* scan-engine
    Copyright (C) 2026 Petar Popov
 
-   Host test of how the plustek backend ends its reader thread and a page.
+   Host test of how the plustek backend ends its reader thread and a page, and
+   of the Scan Jobs that one Engine process makes with it.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License as
@@ -46,7 +47,8 @@
    backend needs to get on, not what a real one answers.
 
    Every test opens a scanner of plustek's device list by the calls a frontend
-   makes.  Run one test by name, or all with no argument.  */
+   makes; those of several Scan Jobs, last in the table, make them through the
+   Engine.  Run one test by name, or all with no argument.  */
 
 #define _GNU_SOURCE
 #include <poll.h>
@@ -57,6 +59,8 @@
 #include <sys/ioctl.h>
 
 #include "plustek.c"
+
+#include "engine.h"
 
 static int failures;
 
@@ -229,11 +233,15 @@ static struct
   int is_silent;        /* no transfer succeeds */
   int set_up_fails;     /* it does not take the page's settings */
   int failed_transfers;
+  int writes;           /* of registers, so far */
   int answers;          /* to how much it has, since the last SCAN command */
   /* the read in progress */
   int address, increment;
 } chip;
 
+void __wrap_sanei_usb_init (void);
+void __wrap_sanei_usb_set_android_fd (int);
+void __wrap_sanei_usb_scan_devices (void);
 SANE_Status __wrap_sanei_usb_find_devices (SANE_Int, SANE_Int,
                                            SANE_Status (*) (SANE_String_Const));
 SANE_Status __wrap_sanei_usb_open (SANE_String_Const, SANE_Int *);
@@ -244,18 +252,45 @@ SANE_Status __wrap_sanei_usb_write_bulk (SANE_Int, const SANE_Byte *,
                                          size_t *);
 SANE_Status __wrap_sanei_usb_read_bulk (SANE_Int, SANE_Byte *, size_t *);
 
+/* What sanei_usb calls the scanner: "stub", or in a Scan Job of the Engine a name
+   with the number of its descriptor.  Empty while it has none.  As in sanei_usb,
+   only a scan after that finds the scanner.  */
+static char device_name[40];
+static int device_is_found;
+
+void
+__wrap_sanei_usb_set_android_fd (int fd)
+{
+  device_name[0] = '\0';
+  device_is_found = 0;
+  if (fd >= 0)
+    snprintf (device_name, sizeof device_name, "libusb:android:%d", fd);
+}
+
+void
+__wrap_sanei_usb_scan_devices (void)
+{
+  device_is_found = device_name[0] != '\0';
+}
+
+void
+__wrap_sanei_usb_init (void)
+{
+  __wrap_sanei_usb_scan_devices ();
+}
+
 SANE_Status
 __wrap_sanei_usb_find_devices (SANE_Int vendor, SANE_Int product,
                                SANE_Status (*found) (SANE_String_Const))
 {
-  return vendor == chip.vendor && product == chip.product
-           ? found ("stub") : SANE_STATUS_GOOD;
+  return vendor == chip.vendor && product == chip.product && device_is_found
+           ? found (device_name) : SANE_STATUS_GOOD;
 }
 
 SANE_Status
 __wrap_sanei_usb_open (SANE_String_Const name, SANE_Int *dn)
 {
-  if (strcmp (name, "stub") != 0 || chip.open_count > 0)
+  if (!device_is_found || strcmp (name, device_name) != 0 || chip.open_count > 0)
     return SANE_STATUS_INVAL; /* as sanei_usb_open */
   chip.open_count++;
   *dn = 0;
@@ -283,6 +318,7 @@ static void
 write_register (int address, SANE_Byte value)
 {
   chip.registers[address] = value;
+  chip.writes++;
   if (address != COMMAND_REGISTER)
     return;
   if (value == GO_HOME || value == GO_FORWARD || value == GO_BACKWARD)
@@ -413,6 +449,16 @@ carriage_goes_home (void)
 #define LIDE_20 0x04a9, 0x220d /* LEDs, which need no time to warm up */
 #define PERFECTION_1260 0x04b8, 0x011d /* a lamp */
 
+/* Attaches the scanner of plustek's device list with these USB ids.  */
+static void
+attach_scanner (SANE_Word vendor, SANE_Word product)
+{
+  memset (&chip, 0, sizeof chip);
+  chip.vendor = vendor;
+  chip.product = product;
+  chip.at_home = 1;
+}
+
 static int descriptors_before; /* the page */
 
 static void
@@ -423,19 +469,25 @@ set_option (int option, void *value)
             SANE_STATUS_GOOD);
 }
 
-/* Opens the scanner of plustek's device list with these USB ids, for a gray
-   page that is larger than a pipe.  */
+/* A gray page that is larger than a pipe.  */
+static void
+choose_page (void)
+{
+  SANE_Word resolution = 150;
+
+  set_option (OPT_MODE, SANE_VALUE_SCAN_MODE_GRAY);
+  set_option (OPT_RESOLUTION, &resolution);
+}
+
+/* Attaches the scanner with these USB ids and opens it, for such a page.  */
 static void
 open_scanner (SANE_Word vendor, SANE_Word product)
 {
   const SANE_Device **devices;
   SANE_Handle handle;
-  SANE_Word resolution = 150;
 
-  memset (&chip, 0, sizeof chip);
-  chip.vendor = vendor;
-  chip.product = product;
-  chip.at_home = 1;
+  attach_scanner (vendor, product);
+  strcpy (device_name, "stub");
   if (sane_init (NULL, NULL) != SANE_STATUS_GOOD
       || sane_get_devices (&devices, SANE_TRUE) != SANE_STATUS_GOOD
       || !devices[0]
@@ -445,8 +497,7 @@ open_scanner (SANE_Word vendor, SANE_Word product)
       exit (1);
     }
   scanner = handle;
-  set_option (OPT_MODE, SANE_VALUE_SCAN_MODE_GRAY);
-  set_option (OPT_RESOLUTION, &resolution);
+  choose_page ();
   descriptors_before = open_descriptors ();
 }
 
@@ -845,6 +896,110 @@ reading_on_after_a_cancel_says_cancelled (void)
     }
 }
 
+/* ---- Scan Jobs of one Engine process ------------------------------------------------ */
+
+/* Opens the scanner on a descriptor with this NUMBER, as the Engine is given a new
+   one for each Scan Job.  */
+static SANE_Status
+open_on (int number, engine_handle **handle)
+{
+  int fd = open ("/dev/null", O_RDWR);
+
+  if (fd < 0 || dup2 (fd, number) != number)
+    abort ();
+  close (fd);
+  return engine_open_usb ("plustek", number, handle);
+}
+
+/* A Scan Job on a descriptor with this NUMBER opens the scanner and gives a page with
+   all its rows.  */
+static void
+check_scan_job (int number)
+{
+  engine_handle *handle;
+  SANE_Status status = open_on (number, &handle);
+
+  CHECK_EQ (status, SANE_STATUS_GOOD);
+  if (status != SANE_STATUS_GOOD)
+    return;
+  scanner = handle->sane;
+  choose_page ();
+  scan_whole_page ();
+  scanner = NULL;
+  engine_close (handle);
+  CHECK_EQ (chip.open_count, 0);
+}
+
+/* The scanner does not answer when it is opened, as with a loose cable, and does so
+   when the user tries again.  */
+static void
+scan_job_after_an_open_that_failed_gives_its_page (void)
+{
+  engine_handle *handle;
+
+  attach_scanner (LIDE_20);
+  chip.is_silent = 1;
+  CHECK_EQ (open_on (40, &handle), SANE_STATUS_INVAL);
+  chip.is_silent = 0;
+  check_scan_job (40);
+}
+
+/* The number of descriptor changes, comes back and changes again.  The backend knows
+   of the scanner once, however often that happens.  */
+static void
+scan_job_on_a_descriptor_of_another_number_gives_its_page (void)
+{
+  static const int numbers[] = { 40, 41, 40, 42, 41 };
+  const SANE_Device **devices = NULL;
+  size_t i;
+
+  attach_scanner (LIDE_20);
+  for (i = 0; i < sizeof numbers / sizeof numbers[0]; i++)
+    {
+      check_scan_job (numbers[i]);
+      CHECK_EQ (sane_get_devices (&devices, SANE_TRUE), SANE_STATUS_GOOD);
+      CHECK_EQ (devices && devices[0] && !devices[1], 1);
+    }
+}
+
+/* A page starts a timer that switches the lamp off later.  It has to end with what the
+   backend knows of the scanner, also after a page that could not begin.  */
+static void
+lamp_timer_does_not_outlive_its_scanner (void)
+{
+  engine_handle *handle;
+
+  attach_scanner (PERFECTION_1260);
+  check_scan_job (40);
+  chip.is_silent = 1;
+  if (open_on (40, &handle) == SANE_STATUS_GOOD)
+    {
+      CHECK_EQ (sane_start (handle->sane), SANE_STATUS_IO_ERROR);
+      engine_close (handle);
+    }
+  CHECK_EQ (open_on (41, &handle), SANE_STATUS_INVAL);
+  CHECK_EQ (alarm (0), 0); /* the seconds that a timer had left */
+}
+
+/* The backend keeps what it has found out about the scanner, and does not set it up
+   again: a lamp that is warm stays on.  */
+static void
+scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is (void)
+{
+  engine_handle *handle;
+  SANE_Status status;
+
+  attach_scanner (PERFECTION_1260);
+  check_scan_job (40);
+  chip.writes = 0;
+  status = open_on (40, &handle);
+  CHECK_EQ (status, SANE_STATUS_GOOD);
+  CHECK_EQ (chip.writes, 0);
+  if (status == SANE_STATUS_GOOD)
+    engine_close (handle);
+  check_scan_job (40);
+}
+
 static const struct
 {
   const char *name;
@@ -880,6 +1035,14 @@ static const struct
     page_that_cannot_be_set_up_ends_with_an_error },
   { "reading_on_after_a_cancel_says_cancelled",
     reading_on_after_a_cancel_says_cancelled },
+  { "scan_job_after_an_open_that_failed_gives_its_page",
+    scan_job_after_an_open_that_failed_gives_its_page },
+  { "scan_job_on_a_descriptor_of_another_number_gives_its_page",
+    scan_job_on_a_descriptor_of_another_number_gives_its_page },
+  { "lamp_timer_does_not_outlive_its_scanner",
+    lamp_timer_does_not_outlive_its_scanner },
+  { "scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is",
+    scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is },
 };
 
 static atomic_int seconds_left;

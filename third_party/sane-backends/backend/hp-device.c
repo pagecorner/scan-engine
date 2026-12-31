@@ -266,7 +266,7 @@ sanei_hp_device_probe_model (enum hp_device_compat_e *compat, HpScsi scsi,
       if (model_name) *model_name = last_model_name;
       return SANE_STATUS_GOOD;
     }
-    sanei_hp_free (last_device);
+    free (last_device);
     last_device = NULL;
   }
   *compat = 0;
@@ -297,8 +297,9 @@ sanei_hp_device_probe_model (enum hp_device_compat_e *compat, HpScsi scsi,
       else if (!UNSUPPORTED( status ))
 	  return status;	/* SCL inquiry failed */
     }
-  /* Save values for next call */
-  last_device = sanei_hp_strdup (sanei_hp_scsi_devicename (scsi));
+  /* Save values for next call, also for one after sane_exit, which frees all
+   * that sanei_hp_strdup makes */
+  last_device = strdup (sanei_hp_scsi_devicename (scsi));
   last_compat = *compat;
   if (model_num) *model_num = last_model_num;
   if (model_name) *model_name = last_model_name;

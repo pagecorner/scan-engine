@@ -6,7 +6,10 @@ add_executable(engine_host_test engine_host_test.c)
 target_compile_options(engine_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(engine_host_test PRIVATE engine Threads::Threads)
 # The test puts a scanner at the USB port and counts network sockets.
-foreach(function socket sanei_usb_find_devices sanei_usb_open sanei_usb_control_msg sanei_usb_close)
+foreach(function socket sanei_usb_init sanei_usb_exit sanei_usb_set_android_fd sanei_usb_scan_devices
+    sanei_usb_find_devices sanei_usb_attach_matching_devices sanei_usb_open sanei_usb_close
+    sanei_usb_get_vendor_product sanei_usb_get_vendor_product_byname sanei_usb_control_msg
+    sanei_usb_write_bulk sanei_usb_read_bulk)
   target_link_options(engine_host_test PRIVATE LINKER:--wrap=${function})
 endforeach()
 
@@ -33,6 +36,7 @@ foreach(name
     opening_a_usb_pixma_asks_for_no_network_socket
     usb_open_without_an_fd_is_refused_and_leaves_usb_free
     second_usb_handle_is_busy_until_the_first_closes
+    every_release_backend_looks_for_the_scanner_on_each_descriptor
     log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page
     log_message_is_one_whole_line_that_leaves_errno_alone
     log_that_nobody_reads_never_holds_the_engine
@@ -72,19 +76,22 @@ foreach(name
     scanner_that_gets_no_temporary_file_is_closed_again
     film_scanner_that_fails_to_calibrate_is_closed_again
     cancelled_two_sided_scan_leaves_no_temporary_file
-    killed_two_sided_scan_leaves_no_temporary_file)
+    killed_two_sided_scan_leaves_no_temporary_file
+    backend_that_starts_anew_lists_its_scanner_once)
   add_test(NAME avision_${name} COMMAND avision_reader_test ${name})
 endforeach()
 
-# How the plustek backend ends its reader thread and a page. plustek.c is compiled into the test as avision.c is.
+# How the plustek backend ends its reader thread and a page, and several Scan Jobs with it in one Engine
+# process. plustek.c is compiled into the test as avision.c is, and the Engine's table takes it from there.
 add_executable(plustek_reader_test plustek_reader_test.c)
 target_include_directories(plustek_reader_test SYSTEM PRIVATE ${SANE}/backend)
 target_compile_options(plustek_reader_test PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(plustek_reader_test PRIVATE sane_engine sane_common)
+target_link_libraries(plustek_reader_test PRIVATE engine sane_common)
 # The test puts a scanner at the USB port, whose waits take no time, lets the reader thread begin
 # late, and counts how often each end of the pipe is closed.
-foreach(function sanei_usb_find_devices sanei_usb_open sanei_usb_close sanei_usb_get_vendor_product
-    sanei_usb_write_bulk sanei_usb_read_bulk pthread_create usleep sleep pipe close)
+foreach(function sanei_usb_init sanei_usb_set_android_fd sanei_usb_scan_devices sanei_usb_find_devices
+    sanei_usb_open sanei_usb_close sanei_usb_get_vendor_product sanei_usb_write_bulk sanei_usb_read_bulk
+    pthread_create usleep sleep pipe close)
   target_link_options(plustek_reader_test PRIVATE LINKER:--wrap=${function})
 endforeach()
 
@@ -104,7 +111,11 @@ foreach(name
     page_ends_within_one_usb_time_limit_of_a_read_that_fails
     page_ends_when_the_scanner_falls_silent
     page_that_cannot_be_set_up_ends_with_an_error
-    reading_on_after_a_cancel_says_cancelled)
+    reading_on_after_a_cancel_says_cancelled
+    scan_job_after_an_open_that_failed_gives_its_page
+    scan_job_on_a_descriptor_of_another_number_gives_its_page
+    lamp_timer_does_not_outlive_its_scanner
+    scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is)
   add_test(NAME plustek_${name} COMMAND plustek_reader_test ${name})
 endforeach()
 

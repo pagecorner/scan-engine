@@ -41,6 +41,7 @@
    an Engine handle and engine_stream_page into a pipe and reads the Page stream back the way the
    app does.  Run one test by name, or all with no argument.  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -901,13 +902,87 @@ usb_fd_is_closed_when_no_device_opens (void)
   close (no_device.seen);
 }
 
-/* A scanner of pixma's device list, 04a9:173a, at the USB port, for the test
-   that attaches it.  The linker sends the linked code's calls of these
-   functions here (--wrap in CMakeLists.txt).  pixma opens this one without a
-   command to it: it only asks for the device descriptor, which here names no
-   serial number.  */
-static int pixma_scanner_attached;
-static int network_sockets; /* asked for by the linked code */
+/* The scanner at the USB port, for the tests that attach one.  The linker sends
+   the linked code's calls of these functions here (--wrap in CMakeLists.txt).
+   As sanei_usb does on Android, the stub names the scanner after the number of
+   its file descriptor, finds it only in a scan after it was given that, and
+   opens it by no other name.  */
+static struct
+{
+  int attached;
+  SANE_Word vendor, product;
+  int answers;     /* control messages, with zeros */
+  int speaks_scl;  /* answers inquiries */
+  int users;       /* of sanei_usb: without any it finds no device */
+  char name[40];   /* empty while the Engine has no descriptor for it */
+  int found;       /* by a scan */
+  int is_open;
+  int opens;       /* so far */
+  int most_opens;  /* that succeed; 0 for no limit */
+  int strays;      /* opens by another name, while it has one */
+  char answer[32]; /* to the last inquiry */
+} port;
+
+/* No device of sanei_usb's own: those of its functions that are not replaced
+   here refuse it.  */
+#define SCANNER_DN 1000
+
+static void
+attach_scanner (SANE_Word vendor, SANE_Word product)
+{
+  memset (&port, 0, sizeof port);
+  port.attached = 1;
+  port.vendor = vendor;
+  port.product = product;
+}
+
+void __real_sanei_usb_set_android_fd (int);
+void
+__wrap_sanei_usb_set_android_fd (int fd)
+{
+  if (!port.attached)
+    {
+      __real_sanei_usb_set_android_fd (fd);
+      return;
+    }
+  port.name[0] = '\0';
+  port.found = port.is_open = 0;
+  if (fd >= 0)
+    snprintf (port.name, sizeof port.name, "libusb:android:%d", fd);
+}
+
+void __real_sanei_usb_scan_devices (void);
+void
+__wrap_sanei_usb_scan_devices (void)
+{
+  if (!port.attached)
+    __real_sanei_usb_scan_devices ();
+  else
+    port.found = port.users > 0 && port.name[0];
+}
+
+void __real_sanei_usb_init (void);
+void
+__wrap_sanei_usb_init (void)
+{
+  if (!port.attached)
+    {
+      __real_sanei_usb_init ();
+      return;
+    }
+  port.users++;
+  __wrap_sanei_usb_scan_devices ();
+}
+
+void __real_sanei_usb_exit (void);
+void
+__wrap_sanei_usb_exit (void)
+{
+  if (!port.attached)
+    __real_sanei_usb_exit ();
+  else if (port.users > 0 && --port.users == 0)
+    port.found = port.is_open = 0;
+}
 
 SANE_Status __real_sanei_usb_find_devices (SANE_Int, SANE_Int,
                                            SANE_Status (*) (SANE_String_Const));
@@ -915,22 +990,134 @@ SANE_Status
 __wrap_sanei_usb_find_devices (SANE_Int vendor, SANE_Int product,
                                SANE_Status (*attach) (SANE_String_Const))
 {
-  if (!pixma_scanner_attached)
+  if (!port.attached)
     return __real_sanei_usb_find_devices (vendor, product, attach);
-  if (vendor != 0x04a9 || product != 0x173a)
-    return SANE_STATUS_GOOD;
-  return attach ("pixma-scanner");
+  if (vendor == port.vendor && product == port.product && port.found)
+    attach (port.name);
+  return SANE_STATUS_GOOD;
+}
+
+/* LINE is one of a conf: "usb <vendor> <product>".  */
+void __real_sanei_usb_attach_matching_devices (const char *,
+                                               SANE_Status (*) (const char *));
+void
+__wrap_sanei_usb_attach_matching_devices (const char *line,
+                                          SANE_Status (*attach) (const char *))
+{
+  int vendor, product;
+
+  if (!port.attached)
+    __real_sanei_usb_attach_matching_devices (line, attach);
+  else if (sscanf (line, " usb %i %i", &vendor, &product) == 2)
+    __wrap_sanei_usb_find_devices (vendor, product, attach);
 }
 
 SANE_Status __real_sanei_usb_open (SANE_String_Const, SANE_Int *);
 SANE_Status
 __wrap_sanei_usb_open (SANE_String_Const name, SANE_Int *dn)
 {
-  if (!pixma_scanner_attached)
+  if (!port.attached)
     return __real_sanei_usb_open (name, dn);
-  if (strcmp (name, "pixma-scanner") != 0)
+  if (!port.found || port.is_open)
     return SANE_STATUS_INVAL;
-  *dn = 0;
+  if (strcmp (name, port.name) != 0)
+    {
+      port.strays++;
+      return SANE_STATUS_INVAL;
+    }
+  if (++port.opens > port.most_opens && port.most_opens > 0)
+    return SANE_STATUS_IO_ERROR;
+  port.is_open = 1;
+  *dn = SCANNER_DN;
+  return SANE_STATUS_GOOD;
+}
+
+/* Tells its ids when KNOWN: sanei_usb refuses a device it does not have.  */
+static SANE_Status
+tell_ids (int known, SANE_Word *vendor, SANE_Word *product)
+{
+  if (!known)
+    return SANE_STATUS_INVAL;
+  *vendor = port.vendor;
+  *product = port.product;
+  return SANE_STATUS_GOOD;
+}
+
+SANE_Status __real_sanei_usb_get_vendor_product (SANE_Int, SANE_Word *,
+                                                 SANE_Word *);
+SANE_Status
+__wrap_sanei_usb_get_vendor_product (SANE_Int dn, SANE_Word *vendor,
+                                     SANE_Word *product)
+{
+  return port.attached
+           ? tell_ids (port.found && dn == SCANNER_DN, vendor, product)
+           : __real_sanei_usb_get_vendor_product (dn, vendor, product);
+}
+
+SANE_Status __real_sanei_usb_get_vendor_product_byname (SANE_String_Const,
+                                                        SANE_Word *,
+                                                        SANE_Word *);
+SANE_Status
+__wrap_sanei_usb_get_vendor_product_byname (SANE_String_Const name,
+                                            SANE_Word *vendor,
+                                            SANE_Word *product)
+{
+  return port.attached
+           ? tell_ids (port.found && strcmp (name, port.name) == 0, vendor,
+                       product)
+           : __real_sanei_usb_get_vendor_product_byname (name, vendor,
+                                                         product);
+}
+
+/* An SCL inquiry is "<escape>*s<number><letter>", and the answer repeats that
+   with another letter.  This scanner is as none of the models that the lower
+   numbers ask for, and has no errors.  To the rest, its settings, it gives a
+   number: the lowest and the highest value, or the present one.  */
+#define SCL_ERRORS 257
+
+static const char *
+scl_value (int number, char letter)
+{
+  if (number < SCL_ERRORS)
+    return "N";
+  return number == SCL_ERRORS || letter == 'L' ? "0V"
+         : letter == 'H' ? "2000V" : "100V";
+}
+
+SANE_Status __real_sanei_usb_write_bulk (SANE_Int, const SANE_Byte *,
+                                         size_t *);
+SANE_Status
+__wrap_sanei_usb_write_bulk (SANE_Int dn, const SANE_Byte *data, size_t *size)
+{
+  const char *inquiry;
+  char text[256];
+  char letter;
+  int number;
+
+  if (!port.attached)
+    return __real_sanei_usb_write_bulk (dn, data, size);
+  if (!port.speaks_scl)
+    return SANE_STATUS_IO_ERROR;
+  snprintf (text, sizeof text, "%.*s", (int) *size, (const char *) data);
+  inquiry = strstr (text, "\033*s");
+  if (inquiry && sscanf (inquiry, "\033*s%d%c", &number, &letter) == 2)
+    snprintf (port.answer, sizeof port.answer, "\033*s%d%c%s", number,
+              letter == 'R' ? 'p' : tolower (letter - 1),
+              scl_value (number, letter));
+  return SANE_STATUS_GOOD;
+}
+
+SANE_Status __real_sanei_usb_read_bulk (SANE_Int, SANE_Byte *, size_t *);
+SANE_Status
+__wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *data, size_t *size)
+{
+  if (!port.attached)
+    return __real_sanei_usb_read_bulk (dn, data, size);
+  if (!port.answer[0])
+    return SANE_STATUS_IO_ERROR;
+  *size = strnlen (port.answer, *size);
+  memcpy (data, port.answer, *size);
+  port.answer[0] = '\0';
   return SANE_STATUS_GOOD;
 }
 
@@ -942,9 +1129,11 @@ __wrap_sanei_usb_control_msg (SANE_Int dn, SANE_Int type, SANE_Int request,
                               SANE_Int value, SANE_Int index, SANE_Int length,
                               SANE_Byte *data)
 {
-  if (!pixma_scanner_attached)
+  if (!port.attached)
     return __real_sanei_usb_control_msg (dn, type, request, value, index,
                                          length, data);
+  if (!port.answers)
+    return SANE_STATUS_IO_ERROR;
   memset (data, 0, (size_t) length);
   return SANE_STATUS_GOOD;
 }
@@ -953,8 +1142,10 @@ void __real_sanei_usb_close (SANE_Int);
 void
 __wrap_sanei_usb_close (SANE_Int dn)
 {
-  if (!pixma_scanner_attached)
+  if (!port.attached)
     __real_sanei_usb_close (dn);
+  else if (dn == SCANNER_DN)
+    port.is_open = 0;
 }
 
 /* No test sends anything to the network: every socket is counted and refused,
@@ -962,6 +1153,8 @@ __wrap_sanei_usb_close (SANE_Int dn)
    pixma_bjnp.c asks for one for each interface except the loopback, so on a
    host without any other this counts none; NoNetworkGuard.cmake does not
    depend on that.  */
+static int network_sockets; /* asked for by the linked code */
+
 int __real_socket (int, int, int);
 int
 __wrap_socket (int domain, int type, int protocol)
@@ -973,17 +1166,20 @@ __wrap_socket (int domain, int type, int protocol)
   return -1;
 }
 
+/* pixma opens this scanner without a command to it: it only asks for the device
+   descriptor, which here names no serial number.  */
 static void
 opening_a_usb_pixma_asks_for_no_network_socket (void)
 {
   usb_stand_in usb = new_usb_stand_in ();
   engine_handle *h = NULL;
 
-  pixma_scanner_attached = 1;
+  attach_scanner (0x04a9, 0x173a);
+  port.answers = 1;
   CHECK_EQ (engine_open_usb ("pixma", usb.fd, &h), SANE_STATUS_GOOD);
   if (h)
     engine_close (h);
-  pixma_scanner_attached = 0;
+  port.attached = 0;
   CHECK_EQ (network_sockets, 0);
   close (usb.seen);
 }
@@ -1025,6 +1221,67 @@ second_usb_handle_is_busy_until_the_first_closes (void)
   close (first.seen);
   close (second.seen);
   close (third.seen);
+}
+
+/* Every Scan Job of an Engine process brings a new descriptor.  Whether the one
+   before could open the scanner or not, and whatever its number was, each
+   backend has to look for the scanner again and open it by its new name.  This
+   one answers nothing: some backends notice that in sane_open, others would
+   only in sane_start.  hp has a second one that answers, because it then keeps
+   the scanner's name aside.  rts8891 waits for ever for an answer in sane_open,
+   so its scanner can be opened only once, when the backend looks for it.  */
+static void
+every_release_backend_looks_for_the_scanner_on_each_descriptor (void)
+{
+  static const struct
+  {
+    const char *backend;
+    SANE_Word vendor, product;
+    int speaks_scl, most_opens;
+  } scanners[] = {
+    { "pixma", 0x04a9, 0x173a, 0, 0 },    { "avision", 0x0638, 0x0a33, 0, 0 },
+    { "plustek", 0x04a9, 0x220d, 0, 0 },  { "fujitsu", 0x04c5, 0x1041, 0, 0 },
+    { "canon_dr", 0x04a9, 0x1602, 0, 0 }, { "hp", 0x03f0, 0x0101, 0, 0 },
+    { "hp", 0x03f0, 0x0101, 1, 0 },       { "hp3900", 0x03f0, 0x2605, 0, 0 },
+    { "hp5400", 0x03f0, 0x1005, 0, 0 },   { "hp5590", 0x03f0, 0x1705, 0, 0 },
+    { "hpljm1005", 0x03f0, 0x3b17, 0, 0 }, { "lexmark", 0x043d, 0x007c, 0, 0 },
+    { "umax1220u", 0x1606, 0x0010, 0, 0 }, { "rts8891", 0x03f0, 0x0705, 0, 1 },
+  };
+  static const int numbers[] = { 40, 40, 41, 40 };
+  size_t i, j;
+
+  CHECK_EQ (sizeof scanners / sizeof scanners[0],
+            sizeof release_backends / sizeof release_backends[0]
+              + 1 /* hp's second one */);
+  for (i = 0; i < sizeof scanners / sizeof scanners[0]; i++)
+    {
+      attach_scanner (scanners[i].vendor, scanners[i].product);
+      port.speaks_scl = scanners[i].speaks_scl;
+      port.most_opens = scanners[i].most_opens;
+      for (j = 0; j < sizeof numbers / sizeof numbers[0]; j++)
+        {
+          int fd = open ("/dev/null", O_RDWR);
+          engine_handle *h;
+
+          if (fd < 0 || dup2 (fd, numbers[j]) != numbers[j])
+            abort ();
+          close (fd);
+          port.opens = port.strays = 0;
+          if (engine_open_usb (scanners[i].backend, numbers[j], &h)
+              == SANE_STATUS_GOOD)
+            engine_close (h);
+          if (port.opens == 0 || port.strays > 0)
+            {
+              fprintf (stderr,
+                       "%s, open %d: the scanner is opened %d times, one that "
+                       "is gone %d times\n",
+                       scanners[i].backend, (int) j + 1, port.opens,
+                       port.strays);
+              failures++;
+            }
+        }
+    }
+  port.attached = 0;
 }
 
 /* ---- the log ---------------------------------------------------------------- */
@@ -1217,6 +1474,8 @@ static const struct
     usb_open_without_an_fd_is_refused_and_leaves_usb_free },
   { "second_usb_handle_is_busy_until_the_first_closes",
     second_usb_handle_is_busy_until_the_first_closes },
+  { "every_release_backend_looks_for_the_scanner_on_each_descriptor",
+    every_release_backend_looks_for_the_scanner_on_each_descriptor },
   { "log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page",
     log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page },
   { "log_message_is_one_whole_line_that_leaves_errno_alone",

@@ -409,6 +409,7 @@ static void usbDev_shutdown( Plustek_Device *dev  )
 
 	DBG( _DBG_INFO, "Shutdown called (dev->fd=%d, %s)\n",
 	                dev->fd, dev->sane.name );
+	usb_StopLampTimer( dev );
 	if( NULL == dev->usbDev.ModelStr ) {
 		DBG( _DBG_INFO, "Function ignored!\n" );
 		return;
@@ -429,7 +430,6 @@ static void usbDev_shutdown( Plustek_Device *dev  )
 		dev->fd = -1;
 		sanei_usb_close( handle );
 	}
-	usb_StopLampTimer( dev );
 }
 
 /**

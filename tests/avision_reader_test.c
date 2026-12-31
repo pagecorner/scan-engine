@@ -45,6 +45,9 @@
    thread from starting, and files from growing.  The stub is no scanner: it
    says what a test needs to get on, not what a real one answers.
 
+   There are tests of the reader thread, of the temporary files, and one of a
+   backend that is started twice.
+
    The tests of the reader thread fill in the state that sane_open and
    sane_start leave.  The tests of the temporary files open a scanner of
    avision's device list with sane_open and scan with sane_start.  As for an
@@ -1212,6 +1215,28 @@ killed_two_sided_scan_leaves_no_temporary_file (void)
   waitpid (child, NULL, 0);
 }
 
+/* sane_exit leaves nothing of the scanners that sane_init and sane_get_devices
+   have found: the Engine starts a backend anew when its scanner may be another
+   one.  */
+static void
+backend_that_starts_anew_lists_its_scanner_once (void)
+{
+  const SANE_Device **devices = NULL;
+  int start;
+
+  sane_exit (); /* what other tests have attached in this process */
+  for (start = 0; start < 2; start++)
+    {
+      reset_stubs ();
+      CHECK_EQ (sane_init (NULL, NULL), SANE_STATUS_GOOD);
+      CHECK_EQ (open_scanner (AV220), SANE_STATUS_GOOD);
+      close_scanner ();
+      CHECK_EQ (sane_get_devices (&devices, SANE_TRUE), SANE_STATUS_GOOD);
+      CHECK_EQ (devices && devices[0] && !devices[1], 1);
+      sane_exit ();
+    }
+}
+
 static const struct
 {
   const char *name;
@@ -1261,6 +1286,8 @@ static const struct
     cancelled_two_sided_scan_leaves_no_temporary_file },
   { "killed_two_sided_scan_leaves_no_temporary_file",
     killed_two_sided_scan_leaves_no_temporary_file },
+  { "backend_that_starts_anew_lists_its_scanner_once",
+    backend_that_starts_anew_lists_its_scanner_once },
 };
 
 static void

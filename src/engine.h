@@ -94,9 +94,10 @@ typedef struct engine_handle
 } engine_handle;
 
 /* Opens DEVICE of the backend called BACKEND.  The backend is initialised on
-   its first open and stays initialised for the life of the process.  Returns
-   SANE_STATUS_INVAL when the build does not link BACKEND, or the status of
-   sane_open; on SANE_STATUS_GOOD *HANDLE is the new handle.  */
+   its first open and stays initialised until engine_open_usb starts it anew or
+   the process ends.  Returns SANE_STATUS_INVAL when the build does not link
+   BACKEND, or the status of sane_open; on SANE_STATUS_GOOD *HANDLE is the new
+   handle.  */
 SANE_Status engine_open (const char *backend, SANE_String_Const device,
                          engine_handle **handle);
 
@@ -107,7 +108,12 @@ SANE_Status engine_open (const char *backend, SANE_String_Const device,
    time: SANE_STATUS_DEVICE_BUSY while another is.  Returns
    SANE_STATUS_INVAL when FD is negative, the build does not link BACKEND or
    the backend finds no device behind FD, or the status of the backend's
-   sane_open.  */
+   sane_open.
+
+   The backend keeps what it has found out about its device only when its last
+   open here succeeded, on a descriptor with the same number.  Otherwise it
+   starts anew, sane_exit and then sane_init, before the open: it must have no
+   handle from engine_open then.  */
 SANE_Status engine_open_usb (const char *backend, int fd,
                              engine_handle **handle);
 

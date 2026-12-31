@@ -102,10 +102,15 @@ engine_find_backend (const char *name)
 
 /* ---- handles ---------------------------------------------------------------- */
 
-/* Which backends sane_init has run for, and whether a USB handle is open,
-   under backend_lock.  sanei_usb's Android fd, and the device list rescans
-   that follow a change of it, change only under it too.  */
-static int initialised[sizeof backends / sizeof backends[0]];
+/* What the Engine knows of each backend, and whether a USB handle is open,
+   under backend_lock.  sanei_usb's Android fd, and its scans for the device
+   behind that, change only under it too.  */
+static struct backend_state
+{
+  int initialised; /* sane_init has run */
+  int opened_fd;   /* the number of the USB fd on which it last opened a device;
+                      -1 when its last USB open failed or there was none */
+} states[sizeof backends / sizeof backends[0]];
 static int usb_open;
 static pthread_mutex_t backend_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -113,14 +118,37 @@ static pthread_mutex_t backend_lock = PTHREAD_MUTEX_INITIALIZER;
 static SANE_Status
 init_backend (const engine_backend *backend)
 {
+  struct backend_state *state = &states[backend - backends];
   SANE_Status status = SANE_STATUS_GOOD;
   SANE_Int version;
-  if (!initialised[backend - backends])
+  if (!state->initialised)
     {
       status = backend->init (&version, NULL);
-      initialised[backend - backends] = status == SANE_STATUS_GOOD;
+      state->initialised = status == SANE_STATUS_GOOD;
+      state->opened_fd = -1;
     }
   return status;
+}
+
+/* Ends BACKEND, for init_backend to start it anew, unless its last USB open
+   succeeded on a descriptor with the number of FD.  Under backend_lock.
+
+   A backend knows a USB device by its name, in which sanei_usb puts that
+   number, and many look for devices only once after sane_init: when that
+   failed they list none, and under another number one that is gone.  A backend
+   that opened its device keeps it, with all it has found out about it.
+
+   sanei_usb must have no fd yet: sane_exit then finds no scanner to send
+   anything to, as plustek does to switch the lamp off.  */
+static void
+end_backend_unless_opened_on (const engine_backend *backend, int fd)
+{
+  struct backend_state *state = &states[backend - backends];
+  if (state->initialised && state->opened_fd != fd)
+    {
+      backend->exit ();
+      state->initialised = 0;
+    }
 }
 
 /* Opens DEVICE of BACKEND, initialised, into a new handle on USB_FD.  */
@@ -194,11 +222,11 @@ engine_open_usb (const char *backend_name, int fd, engine_handle **handle)
     }
   else
     {
-      /* A backend initialised before lists the new device after a
-         rescan.  */
+      end_backend_unless_opened_on (backend, fd);
       sanei_usb_set_android_fd (fd);
-      if (initialised[backend - backends])
-        sanei_usb_scan_devices ();
+      /* This also scans for the device behind FD.  Not every backend does so
+         each time: some only in sane_init, and hp only once in a process.  */
+      sanei_usb_init ();
       status = init_backend (backend);
       if (status == SANE_STATUS_GOOD)
         status = backend->get_devices (&devices, SANE_TRUE);
@@ -209,6 +237,8 @@ engine_open_usb (const char *backend_name, int fd, engine_handle **handle)
         }
       if (status == SANE_STATUS_GOOD)
         status = open_handle (backend, devices[0]->name, fd, handle);
+      states[backend - backends].opened_fd
+        = status == SANE_STATUS_GOOD ? fd : -1;
       if (status == SANE_STATUS_GOOD)
         usb_open = 1;
       else

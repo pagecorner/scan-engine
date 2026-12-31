@@ -568,9 +568,12 @@ sane_exit (void)
       sanei_lexmark_low_destroy (lexmark_device);
       free (lexmark_device);
     }
+  first_lexmark_device = NULL;
+  num_lexmark_device = 0;
 
   if (sane_device_list)
     free (sane_device_list);
+  sane_device_list = NULL;
 
   sanei_usb_exit();
   initialized = SANE_FALSE;

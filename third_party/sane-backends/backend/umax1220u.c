@@ -646,9 +646,12 @@ sane_exit (void)
       free (dev->name);
       free (dev);
     }
+  first_dev = NULL;
+  num_devices = 0;
 
   if (devlist)
     free (devlist);
+  devlist = NULL;
   return;
 }
 
