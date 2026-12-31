@@ -76,6 +76,31 @@ foreach(name
   add_test(NAME avision_${name} COMMAND avision_reader_test ${name})
 endforeach()
 
+# How the plustek backend ends its reader thread. plustek.c is compiled into the test as avision.c is.
+add_executable(plustek_reader_test plustek_reader_test.c)
+target_include_directories(plustek_reader_test SYSTEM PRIVATE ${SANE}/backend)
+target_compile_options(plustek_reader_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(plustek_reader_test PRIVATE sane_engine sane_common)
+# The test puts a scanner at the USB port, whose waits take no time, lets the reader thread begin
+# late, and counts how often each end of the pipe is closed.
+foreach(function sanei_usb_find_devices sanei_usb_open sanei_usb_close sanei_usb_get_vendor_product
+    sanei_usb_write_bulk sanei_usb_read_bulk pthread_create usleep sleep pipe close)
+  target_link_options(plustek_reader_test PRIVATE LINKER:--wrap=${function})
+endforeach()
+
+# The names must match the table in plustek_reader_test.c.
+foreach(name
+    cancel_ends_a_reader_that_waits_for_room_in_the_pipe
+    cancel_ends_a_reader_in_a_usb_transfer
+    cancel_ends_a_reader_that_calibrates
+    cancel_ends_a_reader_that_waits_for_the_lamp
+    cancel_before_the_reader_has_begun_is_not_lost
+    scan_after_a_cancelled_one_is_whole
+    page_that_fails_ends_with_its_status
+    reading_on_after_a_cancel_says_cancelled)
+  add_test(NAME plustek_${name} COMMAND plustek_reader_test ${name})
+endforeach()
+
 # ---- licence guards ------------------------------------------------------------
 
 # Configuring with a backend outside licensing/backend-allowlist.txt fails:

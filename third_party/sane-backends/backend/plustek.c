@@ -586,6 +586,14 @@ do_cancel( Plustek_Scanner *scanner, SANE_Bool closepipe )
 		/* kill our child process and wait until done */
 		sanei_thread_sendsig( scanner->reader_pid, SIGUSR1 );
 
+		/* a reader thread looks for that signal between two transfers, not
+		 * while it waits for room in the pipe: this makes its write fail
+		 */
+		if( !sanei_thread_is_forked() && scanner->r_pipe >= 0 ) {
+			close( scanner->r_pipe );
+			scanner->r_pipe = -1;
+		}
+
 		/* give'em 10 seconds 'til done...*/
 		alarm(10);
 		res = sanei_thread_waitpid( scanner->reader_pid, 0 );
@@ -2578,6 +2586,7 @@ sane_start( SANE_Handle handle )
 	Plustek_Device  *dev = s->hw;
 	SANE_Status      status;
 	int              fds[2];
+	sigset_t         block, old;
 
 	DBG( _DBG_SANE_INIT, "sane_start\n" );
 
@@ -2624,7 +2633,16 @@ sane_start( SANE_Handle handle )
 	s->r_pipe        = fds[0];
 	s->w_pipe        = fds[1];
 	s->ipc_read_done = SANE_FALSE;
+
+	/* the reader looks for SIGUSR1 among its pending signals: were it not
+	 * blocked yet, a cancel that comes at once would end the program or be
+	 * lost
+	 */
+	sigemptyset( &block );
+	sigaddset  ( &block, SIGUSR1 );
+	sigprocmask( SIG_BLOCK, &block, &old );
 	s->reader_pid    = sanei_thread_begin( reader_process, s );
+	sigprocmask( SIG_SETMASK, &old, 0 );
 
 	cancelRead = SANE_FALSE;
 
@@ -2670,7 +2688,10 @@ sane_read( SANE_Handle handle, SANE_Byte *data,
 		for( c = 0; c < sizeof(ipc); ) {
 			nread = read( s->r_pipe, buf, sizeof(ipc));
 			if( nread < 0 ) {
-				if( EAGAIN != errno ) {
+				if( !(s->scanning)) {
+					/* no pipe: do_cancel() has closed it */
+					return do_cancel( s, SANE_TRUE );
+				} else if( EAGAIN != errno ) {
 					do_cancel( s, SANE_TRUE );
 					return SANE_STATUS_IO_ERROR;
 				} else {
@@ -2728,6 +2749,14 @@ sane_read( SANE_Handle handle, SANE_Byte *data,
 	if( 0 == nread ) {
 
 		drvclose( s->hw );
+
+		/* a thread has closed its end of the pipe, but not ended yet: until
+		 * then the status is that of the reader before it
+		 */
+		if( !sanei_thread_is_forked()) {
+			sanei_thread_waitpid( s->reader_pid, 0 );
+			sanei_thread_invalidate( s->reader_pid );
+		}
 		s->exit_code = sanei_thread_get_status( s->reader_pid );
 
 		if( SANE_STATUS_GOOD != s->exit_code ) {
