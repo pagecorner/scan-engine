@@ -46,6 +46,8 @@ add_executable(avision_reader_test avision_reader_test.c)
 target_include_directories(avision_reader_test SYSTEM PRIVATE ${SANE}/backend)
 target_compile_options(avision_reader_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(avision_reader_test PRIVATE sane_engine sane_common)
+# A test makes the reader thread fail to start.
+target_link_options(avision_reader_test PRIVATE LINKER:--wrap=pthread_create)
 
 # The names must match the table in avision_reader_test.c.
 foreach(name
@@ -61,6 +63,11 @@ foreach(name
     flipping_duplex_front_page_that_fails_ends
     cancel_ends_a_flipping_duplex_front_page
     two_sided_scanner_scans_both_sides_without_tmp
+    turned_over_back_page_has_every_row_from_the_top_down
+    every_sheet_has_its_whole_back_page
+    back_page_that_finds_no_room_ends_the_front_page
+    page_whose_offset_file_finds_no_room_ends_with_an_error
+    reader_thread_that_does_not_start_ends_the_page
     every_kind_that_needs_a_temporary_file_opens_without_tmp
     scanner_that_gets_no_temporary_file_is_closed_again
     film_scanner_that_fails_to_calibrate_is_closed_again

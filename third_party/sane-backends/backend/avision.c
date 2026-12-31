@@ -7531,6 +7531,25 @@ open_temp_file (void)
   return fd;
 }
 
+/* Close a temporary file and return the status its page ends with: STATUS, or
+   an error if the page came to its end but something did not get into the file
+   or out of it. On a full disk the last lines fail only here, on their way out
+   of the buffer. */
+static SANE_Status
+close_temp_file (FILE* f, SANE_Status status)
+{
+  int failed = ferror (f);
+
+  if (fclose (f) != 0)
+    failed = 1;
+  if (failed) {
+    DBG (1, "close_temp_file: failed to write or read a temporary file\n");
+    if (status == SANE_STATUS_EOF)
+      status = SANE_STATUS_IO_ERROR;
+  }
+  return status;
+}
+
 /* This function is executed as a child process. The reason this is
    executed as a subprocess is because some (most?) generic SCSI
    interfaces block a SCSI request until it has completed. With a
@@ -7569,6 +7588,7 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
   /* the simple params for the data reader */
   int hw_line = 0;
   int line = 0;
+  int already_eof = 0; /* for each sheet anew: threads would share a static */
 
   unsigned int stripe_size;
   unsigned int stripe_fill;
@@ -7858,7 +7878,6 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
 	    if (dev->inquiry_asic_type > AV_ASIC_C7 && dev->inquiry_asic_type < AV_ASIC_OA980) {
 	      this_read = 0;
 	    } else {
-	      static int already_eof = 0;
 	      if (!already_eof) {
 		DBG (5, "reader_process: first EOF on stripe interlace: hiding.\n");
 		status = SANE_STATUS_GOOD;
@@ -7892,9 +7911,10 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
 	  size_t this_read = stripe_size - stripe_fill;
 	  size_t got;
 
-	  /* limit reads to max_read and global data boundaries */
+	  /* limit reads to max_read, in whole lines, and global data boundaries */
 	  if (this_read > max_bytes_per_read)
-	    this_read = max_bytes_per_read;
+	    this_read = (max_bytes_per_read -
+			 max_bytes_per_read % (unsigned int) s->avdimen.hw_bytes_per_line);
 
 	  if (processed_bytes + this_read > total_size)
 	    this_read = total_size - processed_bytes;
@@ -7903,7 +7923,17 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
 	       (u_long) processed_bytes, (u_long) total_size);
 	  DBG (5, "reader_process: virtual this_read: %lu\n", (u_long) this_read);
 
-	  got = fread (stripe_data + stripe_fill, 1, this_read, rear_fp);
+	  if (deinterlace != NONE)
+	    got = fread (stripe_data + stripe_fill, 1, this_read, rear_fp);
+	  else {
+	    /* Flip the back page of a flipping duplexer: read it line by line
+	       from the end of the file. The seek fails past the first line. */
+	    size_t bpl = (size_t) s->avdimen.hw_bytes_per_line;
+	    for (got = 0; got < this_read; got += bpl)
+	      if (fseek (rear_fp, -(long) (processed_bytes + got + bpl), SEEK_END) != 0 ||
+		  fread (stripe_data + stripe_fill + got, bpl, 1, rear_fp) != 1)
+		break;
+	  }
 	  stripe_fill += (unsigned int) got;
 	  processed_bytes += got;
 	  if (got != this_read)
@@ -7956,12 +7986,11 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
 	       useful_bytes, stripe_fill);
 	}
       if ((dev->hw->feature_type & AV_ADF_FLIPPING_DUPLEX) && s->source_mode == AV_ADF_DUPLEX && !(s->page % 2) && !s->duplex_rear_valid) {
-        /* Here we flip the image by writing the lines from the end of the file to the beginning. */
+        /* Here we save the image as it comes. It is flipped when it is read, as only then its height is known. */
 	unsigned int absline = (unsigned int) ((processed_bytes - stripe_fill) / (size_t) s->avdimen.hw_bytes_per_line);
 	unsigned int abslines = absline + useful_bytes / (unsigned int) s->avdimen.hw_bytes_per_line;
 	uint8_t* ptr = stripe_data;
 	for ( ; absline < abslines; ++absline) {
-          fseek (rear_fp, ((0 - s->params.lines) - (SANE_Int) absline - 2) * s->avdimen.hw_bytes_per_line, SEEK_SET);
           fwrite (ptr, (size_t) s->avdimen.hw_bytes_per_line, 1, rear_fp);
           useful_bytes -= (unsigned int) s->avdimen.hw_bytes_per_line;
           stripe_fill -= (unsigned int) s->avdimen.hw_bytes_per_line;
@@ -8340,10 +8369,11 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
 
     buffer = malloc ((size_t) s->params.bytes_per_line);
     lines = ftell(fp) / s->params.bytes_per_line;
-    rewind(fp);
+    fseek (fp, 0, SEEK_SET); /* rewind would forget a failed write */
 
     for (long line = 0; line < lines; line++) {
-      fread(buffer, (size_t) s->params.bytes_per_line, 1, fp);
+      if (fread (buffer, (size_t) s->params.bytes_per_line, 1, fp) != 1)
+        break; /* close_temp_file sees why */
 
       if ( (!s->duplex_rear_valid && (line < s->avdimen.offset.front.top)) ||
            (s->duplex_rear_valid && (line < s->avdimen.offset.rear.top)) ) {
@@ -8412,7 +8442,7 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
          needs to be reverted. */
       SANE_Int lines = s->params.lines;
       s->page += 1;
-      s->params.lines = -line;
+      s->params.lines = -line; /* not above 0: padding would go into the front page */
       exit_status = read_page (s, pipe_fp);
       s->params.lines = lines;
       s->page -= 1;
@@ -8426,10 +8456,10 @@ read_page (struct Avision_Scanner *s, FILE* pipe_fp)
 
  cleanup:
   if (rear_fp)
-    fclose (rear_fp);
+    exit_status = close_temp_file (rear_fp, exit_status);
 
   if (fp_fd) /* then fp is the temp file */
-    fclose (fp);
+    exit_status = close_temp_file (fp, exit_status);
 
   if (ip_data) free (ip_data);
   if (ip_history)
@@ -9499,6 +9529,13 @@ sane_start (SANE_Handle handle)
   /* create reader routine as new process or thread */
   DBG (3, "sane_start: starting thread\n");
   s->reader_pid = sanei_thread_begin (reader_process, (void *) s);
+  if (!sanei_thread_is_valid (s->reader_pid)) {
+    DBG (1, "sane_start: starting the reader failed\n");
+    close (s->write_fds); /* the reader's to close; do_cancel closes read_fds */
+    s->write_fds = -1;
+    status = SANE_STATUS_NO_MEM;
+    goto stop_scanner_and_return;
+  }
 
   if (sanei_thread_is_forked()) {
     close (s->write_fds);
