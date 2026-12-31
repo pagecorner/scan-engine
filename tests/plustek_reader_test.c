@@ -1,7 +1,7 @@
 /* scan-engine
    Copyright (C) 2026 Petar Popov
 
-   Host test of how the plustek backend ends its reader thread.
+   Host test of how the plustek backend ends its reader thread and a page.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License as
@@ -221,7 +221,15 @@ static struct
   int runs;             /* SCAN commands so far */
   size_t image_bytes;   /* sent since the last one */
   int lamp_is_cold;     /* and changes from run to run */
-  int page_fails;       /* it sends no image data, but for the calibration */
+  size_t longest_read;  /* that it answers with so many bytes; 0 for no limit */
+  int late_answers;     /* says so many times that it has no image data yet */
+  int page_reads;       /* of the page's image data, asked for so far */
+  int first_to_fail, last_to_fail; /* of them; their data is lost */
+  int last_answered;    /* of the page's reads, before the chip falls silent */
+  int is_silent;        /* no transfer succeeds */
+  int set_up_fails;     /* it does not take the page's settings */
+  int failed_transfers;
+  int answers;          /* to how much it has, since the last SCAN command */
   /* the read in progress */
   int address, increment;
 } chip;
@@ -285,7 +293,37 @@ write_register (int address, SANE_Byte value)
     {
       chip.runs++;
       chip.image_bytes = 0;
+      chip.page_reads = chip.answers = 0;
     }
+}
+
+/* What the chip is asked for now is image data of the page, not of the
+   calibration.  */
+static int
+reads_the_page (void)
+{
+  return chip.address == 0 && scanner
+         && (scanner->hw->scanning.dwFlag & SCANFLAG_Scanning) != 0;
+}
+
+/* A write to ADDRESS brings the settings of the page: they go out as one block
+   when the calibration is over and the page has not begun.  */
+static int
+sets_the_page_up (int address, size_t size)
+{
+  return address == 0x08 && size > 4 + 1 && scanner
+         && scanner->hw->scanning.fCalibrated
+         && (scanner->hw->scanning.dwFlag & SCANFLAG_Scanning) == 0;
+}
+
+/* Whether the transfer that is under way fails, for FAILS or because the scanner
+   is silent.  Counts it if so.  */
+static int
+transfer_fails (int fails)
+{
+  fails = fails || chip.is_silent;
+  chip.failed_transfers += fails;
+  return fails;
 }
 
 static SANE_Byte
@@ -299,7 +337,7 @@ read_register (int address)
       return (SANE_Byte) (0x80 + chip.image_bytes++ % 101
                           + (chip.lamp_is_cold && chip.runs % 2 ? 20 : 0));
     case 0x01: /* how much image data there is */
-      return *command == SCAN ? 100 : 0;
+      return *command == SCAN && ++chip.answers > chip.late_answers ? 100 : 0;
     case 0x02: /* the home sensor */
       return (SANE_Byte) chip.at_home;
     case COMMAND_REGISTER:
@@ -326,28 +364,39 @@ __wrap_sanei_usb_write_bulk (SANE_Int dn, const SANE_Byte *buffer,
   size_t i;
 
   (void) dn;
+  if (transfer_fails (chip.set_up_fails && sets_the_page_up (buffer[1], *size)))
+    return SANE_STATUS_IO_ERROR;
   chip.address = buffer[1];
   chip.increment = buffer[0] >> 1;
   if (!(buffer[0] & 1))
     for (i = 4; i < *size; i++, chip.address += chip.increment)
       write_register (chip.address, buffer[i]);
+  else if (reads_the_page ())
+    chip.page_reads++;
   return SANE_STATUS_GOOD;
 }
 
 SANE_Status
 __wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *buffer, size_t *size)
 {
-  int image = chip.address == 0;
-  int page = scanner && (scanner->hw->scanning.dwFlag & SCANFLAG_Scanning) != 0;
+  int page = reads_the_page ();
   size_t i;
 
   (void) dn;
-  if (image && hold == (page ? IN_THE_PAGE : IN_THE_CALIBRATION))
+  if (chip.address == 0 && hold == (page ? IN_THE_PAGE : IN_THE_CALIBRATION))
     hold_the_reader ();
-  if (image && page && chip.page_fails)
-    return SANE_STATUS_IO_ERROR;
+  if (transfer_fails (page && chip.page_reads >= chip.first_to_fail
+                      && chip.page_reads <= chip.last_to_fail))
+    {
+      chip.image_bytes += *size;
+      return SANE_STATUS_IO_ERROR;
+    }
+  if (chip.longest_read && *size > chip.longest_read)
+    *size = chip.longest_read;
   for (i = 0; i < *size; i++, chip.address += chip.increment)
     buffer[i] = read_register (chip.address);
+  if (page && chip.page_reads == chip.last_answered)
+    chip.is_silent = 1;
   return SANE_STATUS_GOOD;
 }
 
@@ -438,7 +487,28 @@ check_reader_is_gone (void)
   CHECK_EQ (open_descriptors (), descriptors_before);
 }
 
+#define EVERY_LATER_ONE 1000000
+
+/* The page's reads of image data fail from the FIRST to the LAST one, counted
+   from 1, in this scan and in later ones.  Counts the failures anew.  */
+static void
+fail_reads (int first, int last)
+{
+  chip.first_to_fail = first;
+  chip.last_to_fail = last;
+  chip.failed_transfers = 0;
+}
+
+/* The scanner works again.  */
+static void
+let_nothing_fail (void)
+{
+  fail_reads (0, 0);
+  chip.last_answered = chip.is_silent = chip.set_up_fails = 0;
+}
+
 static SANE_Byte page[1000000]; /* the last one that scan_page read */
+static SANE_Parameters params;  /* and what the backend said of it */
 
 /* Scans a page to its end.  Returns the status that ended it, and in *BYTES how
    many bytes came before it.  */
@@ -448,10 +518,54 @@ scan_page (size_t *bytes)
   SANE_Status status = sane_start (scanner);
   SANE_Int length = 0;
 
+  sane_get_parameters (scanner, &params);
   for (*bytes = 0; status == SANE_STATUS_GOOD; *bytes += (size_t) length)
     status = sane_read (scanner, page + *bytes, (SANE_Int) (sizeof page - *bytes),
                         &length);
   return status;
+}
+
+static SANE_Byte whole_page[sizeof page]; /* what a good scan gives */
+
+/* Scans it.  */
+static void
+scan_whole_page (void)
+{
+  size_t bytes;
+
+  CHECK_EQ (scan_page (&bytes), SANE_STATUS_EOF);
+  CHECK_EQ (bytes, params.lines * params.bytes_per_line);
+  memcpy (whole_page, page, bytes);
+}
+
+/* The next page gives the first ROWS rows of the whole one and no other, then
+   STATUS.  */
+static void
+check_page_ends (int rows, SANE_Status status)
+{
+  size_t bytes;
+
+  CHECK_EQ (scan_page (&bytes), status);
+  CHECK_EQ (bytes, rows * params.bytes_per_line);
+  CHECK_EQ (memcmp (page, whole_page, bytes), 0);
+}
+
+/* The next page ends with an error after the first ROWS rows of the whole one, and
+   its reader is gone after the cancel with which a frontend answers it.  */
+static void
+check_page_fails_after (int rows)
+{
+  check_page_ends (rows, SANE_STATUS_IO_ERROR);
+  sane_cancel (scanner);
+  check_reader_is_gone ();
+}
+
+/* The next page is whole once the scanner works again.  */
+static void
+check_scanner_recovers (void)
+{
+  let_nothing_fail ();
+  check_page_ends (params.lines, SANE_STATUS_EOF);
 }
 
 /* ---- tests ----------------------------------------------------------------------- */
@@ -535,16 +649,10 @@ cancel_before_the_reader_has_begun_is_not_lost (void)
 static void
 scan_after_a_cancelled_one_is_whole (void)
 {
-  static SANE_Byte first[sizeof page];
-  size_t first_bytes, bytes;
-  SANE_Parameters params;
   enum place place;
 
   open_scanner (LIDE_20);
-  CHECK_EQ (scan_page (&first_bytes), SANE_STATUS_EOF);
-  memcpy (first, page, first_bytes);
-  sane_get_parameters (scanner, &params);
-  CHECK_EQ (first_bytes, params.lines * params.bytes_per_line);
+  scan_whole_page ();
   for (place = IN_THE_CALIBRATION; place <= AT_THE_FULL_PIPE; place++)
     {
       if (place == WHILE_THE_LAMP_WARMS_UP)
@@ -552,9 +660,7 @@ scan_after_a_cancelled_one_is_whole (void)
       for (reader_ends_late = 0; reader_ends_late < 2; reader_ends_late++)
         {
           cancel_at (place);
-          CHECK_EQ (scan_page (&bytes), SANE_STATUS_EOF);
-          CHECK_EQ (bytes, first_bytes);
-          CHECK_EQ (memcmp (page, first, first_bytes), 0);
+          check_page_ends (params.lines, SANE_STATUS_EOF);
           check_reader_is_gone ();
         }
       reader_ends_late = 0;
@@ -570,13 +676,148 @@ page_that_fails_ends_with_its_status (void)
   size_t bytes;
 
   open_scanner (LIDE_20);
-  chip.page_fails = reader_ends_late = 1;
+  fail_reads (1, EVERY_LATER_ONE);
+  reader_ends_late = 1;
   CHECK_EQ (scan_page (&bytes), SANE_STATUS_IO_ERROR);
   CHECK_EQ (bytes, 0);
   sane_cancel (scanner);
   check_reader_is_gone ();
-  chip.page_fails = reader_ends_late = 0;
+  let_nothing_fail ();
+  reader_ends_late = 0;
   CHECK_EQ (scan_page (&bytes), SANE_STATUS_EOF);
+  close_scanner ();
+}
+
+/* One read fails and the next ones do not, as when the bus stalls for a while:
+   each read of the page in turn, the last one too.  The first ones, WITHOUT_ROWS
+   of them, bring rows that are not in the page, each later one 32 that are.  The
+   carriage goes home, and the next page is whole again.  */
+static void
+fail_each_read_in_turn (int without_rows)
+{
+  int reads, n;
+
+  scan_whole_page ();
+  reads = chip.page_reads;
+  CHECK_EQ (reads, without_rows + (params.lines + 31) / 32);
+  for (n = 1; n <= reads; n++)
+    {
+      fail_reads (n, n);
+      check_page_fails_after (n <= without_rows ? 0
+                                                : (n - without_rows - 1) * 32);
+      CHECK_EQ (chip.page_reads, n);
+      CHECK_EQ (carriage_goes_home (), 1);
+      check_scanner_recovers ();
+    }
+}
+
+static void
+page_ends_with_an_error_at_the_first_read_that_fails (void)
+{
+  open_scanner (LIDE_20);
+  fail_each_read_in_turn (1); /* 3 rows to skip */
+  close_scanner ();
+}
+
+/* The scanner takes the colours of a row at three places, so the first rows have
+   only some of them and are discarded: at this resolution a whole read.  */
+static void
+colour_page_ends_with_an_error_at_the_first_read_that_fails (void)
+{
+  SANE_Word resolution = 2400, width = SANE_FIX (5), height = SANE_FIX (1.5);
+
+  open_scanner (PERFECTION_1260);
+  set_option (OPT_MODE, SANE_VALUE_SCAN_MODE_COLOR);
+  set_option (OPT_RESOLUTION, &resolution);
+  set_option (OPT_BR_X, &width);
+  set_option (OPT_BR_Y, &height);
+  fail_each_read_in_turn (2 + 1); /* 48 rows to skip, 32 to discard */
+  close_scanner ();
+}
+
+/* A read may bring less than was asked for, and the first one may have to wait:
+   neither is a failure.  */
+static void
+page_is_whole_however_short_or_late_its_reads_are (void)
+{
+  open_scanner (LIDE_20);
+  scan_whole_page ();
+  chip.longest_read = 997;
+  chip.late_answers = 100;
+  check_page_ends (params.lines, SANE_STATUS_EOF);
+  close_scanner ();
+}
+
+/* At this resolution the scanner takes three rows for two of the page, and it may
+   have one to spare in the end.  Here that one comes with a read of its own.  */
+static void
+page_is_whole_when_a_read_fails_after_its_last_row (void)
+{
+  SANE_Word resolution = 50, height = SANE_FIX (22);
+  int reads;
+
+  open_scanner (LIDE_20);
+  set_option (OPT_RESOLUTION, &resolution);
+  set_option (OPT_BR_Y, &height);
+  scan_whole_page ();
+  CHECK_EQ (params.lines, 43); /* takes 64 rows: two reads */
+  reads = chip.page_reads;
+  CHECK_EQ (reads, 1 + 2 + 1);
+  fail_reads (reads, reads);
+  check_page_ends (params.lines, SANE_STATUS_EOF);
+  CHECK_EQ (chip.failed_transfers, 1);
+  close_scanner ();
+}
+
+/* A scanner that sends no more image data costs one transfer that runs into its
+   time limit, not one for each read that is left.  */
+static void
+page_ends_within_one_usb_time_limit_of_a_read_that_fails (void)
+{
+  open_scanner (LIDE_20);
+  scan_whole_page ();
+  fail_reads (7, EVERY_LATER_ONE);
+  check_page_fails_after (5 * 32);
+  CHECK_EQ (chip.failed_transfers, 1);
+  check_scanner_recovers ();
+  close_scanner ();
+}
+
+/* One that answers nothing at all costs a few more, however much of the page is
+   left: at most seven with which the backend tries to stop the scanner and to send
+   the carriage home, and one for a setting that the last read has of its own.  */
+static void
+page_ends_when_the_scanner_falls_silent (void)
+{
+  int reads, n, most;
+
+  open_scanner (LIDE_20);
+  scan_whole_page ();
+  reads = chip.page_reads;
+  for (n = 1; n < reads; n++)
+    {
+      fail_reads (0, 0);
+      chip.last_answered = n;
+      check_page_fails_after ((n - 1) * 32);
+      most = 1 + 7 + (n + 1 == reads);
+      if (chip.failed_transfers > most)
+        CHECK_EQ (chip.failed_transfers, most);
+      check_scanner_recovers ();
+    }
+  close_scanner ();
+}
+
+/* The reader has no image to read then.  */
+static void
+page_that_cannot_be_set_up_ends_with_an_error (void)
+{
+  open_scanner (LIDE_20);
+  scan_whole_page ();
+  fail_reads (0, 0);
+  chip.set_up_fails = 1;
+  check_page_fails_after (0);
+  CHECK_EQ (chip.failed_transfers, 1);
+  check_scanner_recovers ();
   close_scanner ();
 }
 
@@ -623,6 +864,20 @@ static const struct
     scan_after_a_cancelled_one_is_whole },
   { "page_that_fails_ends_with_its_status",
     page_that_fails_ends_with_its_status },
+  { "page_ends_with_an_error_at_the_first_read_that_fails",
+    page_ends_with_an_error_at_the_first_read_that_fails },
+  { "colour_page_ends_with_an_error_at_the_first_read_that_fails",
+    colour_page_ends_with_an_error_at_the_first_read_that_fails },
+  { "page_is_whole_however_short_or_late_its_reads_are",
+    page_is_whole_however_short_or_late_its_reads_are },
+  { "page_is_whole_when_a_read_fails_after_its_last_row",
+    page_is_whole_when_a_read_fails_after_its_last_row },
+  { "page_ends_within_one_usb_time_limit_of_a_read_that_fails",
+    page_ends_within_one_usb_time_limit_of_a_read_that_fails },
+  { "page_ends_when_the_scanner_falls_silent",
+    page_ends_when_the_scanner_falls_silent },
+  { "page_that_cannot_be_set_up_ends_with_an_error",
+    page_that_cannot_be_set_up_ends_with_an_error },
   { "reading_on_after_a_cancel_says_cancelled",
     reading_on_after_a_cancel_says_cancelled },
 };

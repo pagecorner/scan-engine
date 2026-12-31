@@ -1891,6 +1891,8 @@ static void usb_GetImageProc( Plustek_Device *dev )
 /**
  * here we read the image data into our intermediate buffer (in the NT version
  * the function was implemented as thread)
+ * @return the number of lines there are to process now, 0 when there are no
+ *         more: at the end of the image, on a cancel, or when a read failed
  */
 static SANE_Int usb_ReadData( Plustek_Device *dev )
 {
@@ -1974,6 +1976,9 @@ static SANE_Int usb_ReadData( Plustek_Device *dev )
 
 			if( dwRet )
 				return dwRet;
+		} else {
+			/* the lines of this read are lost, no later one makes up for them */
+			return 0;
 		}
 	}
 	return 0;

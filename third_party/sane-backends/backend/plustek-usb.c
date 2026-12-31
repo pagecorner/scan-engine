@@ -1441,6 +1441,14 @@ usbDev_ReadLine( Plustek_Device *dev )
 			return _E_ABORT;
 		}
 
+		/* the image always has enough lines for the user, so when there is
+		 * none left to process, a read has failed, or there was no scan
+		 */
+		if( 0 == scan->dwLinesToProcess ) {
+			DBG( _DBG_ERROR, "readLine() - no more image data\n" );
+			return _E_DATAREAD;
+		}
+
 		if( !(scan->dwFlag & SCANFLAG_SampleY))	{
 
 			scan->pfnProcess( dev );

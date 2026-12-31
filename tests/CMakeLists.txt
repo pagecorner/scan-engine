@@ -76,7 +76,7 @@ foreach(name
   add_test(NAME avision_${name} COMMAND avision_reader_test ${name})
 endforeach()
 
-# How the plustek backend ends its reader thread. plustek.c is compiled into the test as avision.c is.
+# How the plustek backend ends its reader thread and a page. plustek.c is compiled into the test as avision.c is.
 add_executable(plustek_reader_test plustek_reader_test.c)
 target_include_directories(plustek_reader_test SYSTEM PRIVATE ${SANE}/backend)
 target_compile_options(plustek_reader_test PRIVATE -Wall -Wextra -Werror)
@@ -97,6 +97,13 @@ foreach(name
     cancel_before_the_reader_has_begun_is_not_lost
     scan_after_a_cancelled_one_is_whole
     page_that_fails_ends_with_its_status
+    page_ends_with_an_error_at_the_first_read_that_fails
+    colour_page_ends_with_an_error_at_the_first_read_that_fails
+    page_is_whole_however_short_or_late_its_reads_are
+    page_is_whole_when_a_read_fails_after_its_last_row
+    page_ends_within_one_usb_time_limit_of_a_read_that_fails
+    page_ends_when_the_scanner_falls_silent
+    page_that_cannot_be_set_up_ends_with_an_error
     reading_on_after_a_cancel_says_cancelled)
   add_test(NAME plustek_${name} COMMAND plustek_reader_test ${name})
 endforeach()
