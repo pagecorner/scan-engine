@@ -111,7 +111,8 @@ SANE_Status engine_open (const char *backend, SANE_String_Const device,
    sane_open.
 
    The backend keeps what it has found out about its device only when its last
-   open here succeeded, on a descriptor with the same number.  Otherwise it
+   open here succeeded, on a descriptor with the same number, and the device
+   has stayed attached since.  Otherwise, or when fstat does not tell that, it
    starts anew, sane_exit and then sane_init, before the open: it must have no
    handle from engine_open then.  */
 SANE_Status engine_open_usb (const char *backend, int fd,

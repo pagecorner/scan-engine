@@ -57,6 +57,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "plustek.c"
 
@@ -90,6 +92,8 @@ int __real_pipe (int *);
 int __wrap_pipe (int *);
 int __real_close (int);
 int __wrap_close (int);
+int __real_fstat (int, struct stat *);
+int __wrap_fstat (int, struct stat *);
 
 static void
 wait_a_millisecond (void)
@@ -193,6 +197,17 @@ __wrap_close (int fd)
   return result;
 }
 
+static int nodes_are_hidden; /* the system does not tell what a descriptor leads to */
+
+int
+__wrap_fstat (int fd, struct stat *status)
+{
+  if (!nodes_are_hidden)
+    return __real_fstat (fd, status);
+  errno = EACCES;
+  return -1;
+}
+
 static int
 open_descriptors (void)
 {
@@ -208,6 +223,7 @@ open_descriptors (void)
 
 static Plustek_Scanner *scanner;
 
+#define MISC_IO_REGISTER 0x59
 #define VERSION_REGISTER 0x69
 #define COMMAND_REGISTER 0x07
 #define GO_HOME 2
@@ -447,12 +463,23 @@ carriage_goes_home (void)
 /* ---- a scanner ------------------------------------------------------------------ */
 
 #define LIDE_20 0x04a9, 0x220d /* LEDs, which need no time to warm up */
+#define LIDE_30 0x04a9, 0x220e
 #define PERFECTION_1260 0x04b8, 0x011d /* a lamp */
 
-/* Attaches the scanner of plustek's device list with these USB ids.  */
+/* The device node that a descriptor of the scanner leads to.  As the system does,
+   each attach makes a new one, whose inode number no earlier one had.  */
+static int node = -1;
+
+/* Attaches the scanner of plustek's device list with these USB ids, in place of the
+   one before.  Its registers are as after it was switched on.  */
 static void
 attach_scanner (SANE_Word vendor, SANE_Word product)
 {
+  if (node >= 0)
+    close (node);
+  node = memfd_create ("scanner", 0);
+  if (node < 0)
+    abort ();
   memset (&chip, 0, sizeof chip);
   chip.vendor = vendor;
   chip.product = product;
@@ -903,13 +930,12 @@ reading_on_after_a_cancel_says_cancelled (void)
 static SANE_Status
 open_on (int number, engine_handle **handle)
 {
-  int fd = open ("/dev/null", O_RDWR);
-
-  if (fd < 0 || dup2 (fd, number) != number)
+  if (dup2 (node, number) != number)
     abort ();
-  close (fd);
   return engine_open_usb ("plustek", number, handle);
 }
+
+static SANE_Byte opened_misc_io[3]; /* as check_scan_job's open left these registers */
 
 /* A Scan Job on a descriptor with this NUMBER opens the scanner and gives a page with
    all its rows.  */
@@ -922,12 +948,26 @@ check_scan_job (int number)
   CHECK_EQ (status, SANE_STATUS_GOOD);
   if (status != SANE_STATUS_GOOD)
     return;
+  memcpy (opened_misc_io, &chip.registers[MISC_IO_REGISTER], sizeof opened_misc_io);
   scanner = handle->sane;
   choose_page ();
   scan_whole_page ();
   scanner = NULL;
   engine_close (handle);
   CHECK_EQ (chip.open_count, 0);
+}
+
+/* A Scan Job with the scanner LIDE_20 after it has lost what it was set to.  The open
+   has to set it up, with the misc I/O of its model in plustek's list.  Other registers do
+   not tell: plustek computes some, at the first open, from parameters that it leaves
+   undefined.  */
+static void
+check_scan_job_that_sets_lide_20_up (void)
+{
+  static const SANE_Byte misc_io[sizeof opened_misc_io] = { 0x66, 0x16, 0x91 };
+
+  check_scan_job (40);
+  CHECK_EQ (memcmp (opened_misc_io, misc_io, sizeof misc_io), 0);
 }
 
 /* The scanner does not answer when it is opened, as with a loose cable, and does so
@@ -962,6 +1002,67 @@ scan_job_on_a_descriptor_of_another_number_gives_its_page (void)
     }
 }
 
+/* The scanner is detached and attached again, between two Scan Jobs or, as with a loose
+   cable, in the middle of a page, and its descriptor has the same number as before.  It
+   is set up as in the first Scan Job of a process.  */
+static void
+scan_job_after_the_scanner_was_attached_again_sets_it_up_anew (void)
+{
+  engine_handle *handle;
+  SANE_Status status;
+  size_t bytes;
+
+  attach_scanner (LIDE_20);
+  check_scan_job_that_sets_lide_20_up ();
+
+  attach_scanner (LIDE_20);
+  check_scan_job_that_sets_lide_20_up ();
+
+  status = open_on (40, &handle);
+  CHECK_EQ (status, SANE_STATUS_GOOD);
+  if (status != SANE_STATUS_GOOD)
+    return;
+  scanner = handle->sane;
+  choose_page ();
+  chip.last_answered = 2; /* of the page's reads */
+  CHECK_EQ (scan_page (&bytes), SANE_STATUS_IO_ERROR);
+  scanner = NULL;
+  engine_close (handle);
+
+  attach_scanner (LIDE_20);
+  check_scan_job_that_sets_lide_20_up ();
+}
+
+/* The highest resolution that the scanner at the USB port offers.  */
+static SANE_Word
+highest_resolution (void)
+{
+  engine_handle *handle;
+  SANE_Status status = open_on (40, &handle);
+  SANE_Word highest;
+
+  CHECK_EQ (status, SANE_STATUS_GOOD);
+  if (status != SANE_STATUS_GOOD)
+    return 0;
+  highest = engine_get_option_descriptor (handle, OPT_RESOLUTION)->constraint.range->max;
+  engine_close (handle);
+  return highest;
+}
+
+/* A scanner of another model takes the place of the one before, and its descriptor has
+   the same number.  */
+static void
+another_model_on_the_same_number_gets_its_own_options (void)
+{
+  attach_scanner (LIDE_20);
+  CHECK_EQ (highest_resolution (), 1200);
+  attach_scanner (LIDE_30);
+  CHECK_EQ (highest_resolution (), 2400);
+  check_scan_job (40);
+  attach_scanner (LIDE_20);
+  CHECK_EQ (highest_resolution (), 1200);
+}
+
 /* A page starts a timer that switches the lamp off later.  It has to end with what the
    backend knows of the scanner, also after a page that could not begin.  */
 static void
@@ -981,10 +1082,10 @@ lamp_timer_does_not_outlive_its_scanner (void)
   CHECK_EQ (alarm (0), 0); /* the seconds that a timer had left */
 }
 
-/* The backend keeps what it has found out about the scanner, and does not set it up
-   again: a lamp that is warm stays on.  */
+/* The backend keeps what it has found out about the scanner while that stays attached,
+   and does not set it up again: a lamp that is warm stays on.  */
 static void
-scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is (void)
+scan_job_on_a_scanner_that_stayed_attached_leaves_it_as_it_is (void)
 {
   engine_handle *handle;
   SANE_Status status;
@@ -998,6 +1099,27 @@ scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is (void)
   if (status == SANE_STATUS_GOOD)
     engine_close (handle);
   check_scan_job (40);
+}
+
+/* When the system does not tell the node behind the descriptor of a Scan Job or of the one
+   before it, the scanner may have been attached again in between.  Here it was not, so that
+   the node would say that it stayed, but it has lost what it was set to.  */
+static void
+scan_job_that_cannot_tell_the_attach_sets_the_scanner_up_anew (void)
+{
+  int hidden_before, hidden_now;
+
+  for (hidden_before = 0; hidden_before < 2; hidden_before++)
+    for (hidden_now = !hidden_before; hidden_now < 2; hidden_now++)
+      {
+        attach_scanner (LIDE_20);
+        nodes_are_hidden = hidden_before;
+        check_scan_job (40);
+        nodes_are_hidden = hidden_now;
+        memset (chip.registers, 0, sizeof chip.registers);
+        check_scan_job_that_sets_lide_20_up ();
+      }
+  nodes_are_hidden = 0;
 }
 
 static const struct
@@ -1039,10 +1161,16 @@ static const struct
     scan_job_after_an_open_that_failed_gives_its_page },
   { "scan_job_on_a_descriptor_of_another_number_gives_its_page",
     scan_job_on_a_descriptor_of_another_number_gives_its_page },
+  { "scan_job_after_the_scanner_was_attached_again_sets_it_up_anew",
+    scan_job_after_the_scanner_was_attached_again_sets_it_up_anew },
+  { "another_model_on_the_same_number_gets_its_own_options",
+    another_model_on_the_same_number_gets_its_own_options },
+  { "scan_job_that_cannot_tell_the_attach_sets_the_scanner_up_anew",
+    scan_job_that_cannot_tell_the_attach_sets_the_scanner_up_anew },
   { "lamp_timer_does_not_outlive_its_scanner",
     lamp_timer_does_not_outlive_its_scanner },
-  { "scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is",
-    scan_job_on_a_descriptor_of_the_same_number_leaves_the_scanner_as_it_is },
+  { "scan_job_on_a_scanner_that_stayed_attached_leaves_it_as_it_is",
+    scan_job_on_a_scanner_that_stayed_attached_leaves_it_as_it_is },
 };
 
 static atomic_int seconds_left;
