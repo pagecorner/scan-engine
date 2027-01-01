@@ -915,6 +915,9 @@ static struct
   SANE_Word vendor, product;
   int answers;     /* control messages, with zeros */
   int is_hp5590;   /* answers them as a scanner of hp5590 */
+  int sheets;      /* in the feeder of that one */
+  int says_empty;  /* it has sent all its rows, it says */
+  long long sent;  /* bytes of its sheets, one after another */
   int speaks_scl;  /* answers inquiries */
   int model;       /* the number by which hp asks for its model */
   int unknown;     /* the number of a setting or of data that it does not
@@ -1187,6 +1190,8 @@ __wrap_sanei_usb_write_bulk (SANE_Int dn, const SANE_Byte *data, size_t *size)
 
   if (!port.attached)
     return __real_sanei_usb_write_bulk (dn, data, size);
+  if (port.is_hp5590)
+    return SANE_STATUS_GOOD;
   if (!port.speaks_scl || next_transfer_fails ())
     {
       *size = 0;
@@ -1206,6 +1211,26 @@ __wrap_sanei_usb_write_bulk (SANE_Int dn, const SANE_Byte *data, size_t *size)
   return SANE_STATUS_GOOD;
 }
 
+/* A scanner of hp5590 has sheets of 148 mm in its feeder, which are white, and
+   scans them in lineart at 100 dpi.  It sends 1 for white, and a last byte of 0
+   in each row but a sheet's last one.  */
+enum { SHEET_ROWS = 583, SHEET_ROW_BYTES = 107 };
+
+static void
+send_sheets (SANE_Byte *data, size_t size)
+{
+  size_t i;
+
+  for (i = 0; i < size; i++, port.sent++)
+    {
+      long long row = port.sent / SHEET_ROW_BYTES;
+      int is_mark = port.sent % SHEET_ROW_BYTES == SHEET_ROW_BYTES - 1;
+
+      data[i] = row >= (long long) port.sheets * SHEET_ROWS ? 0
+                : is_mark && row % SHEET_ROWS != SHEET_ROWS - 1 ? 0 : 0xff;
+    }
+}
+
 /* The answer to an inquiry is lost when its read fails.  */
 SANE_Status __real_sanei_usb_read_bulk (SANE_Int, SANE_Byte *, size_t *);
 SANE_Status
@@ -1215,6 +1240,11 @@ __wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *data, size_t *size)
 
   if (!port.attached)
     return __real_sanei_usb_read_bulk (dn, data, size);
+  if (port.is_hp5590)
+    {
+      send_sheets (data, *size);
+      return SANE_STATUS_GOOD;
+    }
   if (++port.reads > port.most_reads)
     port.most_reads = port.reads;
   if (port.is_late && port.reads == 1)
@@ -1241,16 +1271,23 @@ __wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *data, size_t *size)
 }
 
 /* hp5590 wraps its commands: it sends a header with the command and the length
-   of the answer, asks whether that was understood, and reads the answer in
-   pieces.  Afterwards it asks for the last command.  The scanner says what it is
-   in its answer of 50 bytes, and answers the rest with zeros.  */
+   of its data or of the answer, asks whether that was understood, and sends the
+   data or reads the answer in pieces.  Afterwards it asks for the last command.
+   The scanner says what it is, keeps the count of its scans, gives the answers
+   that hp5590 looks for and zeros for the rest.  */
 static void
 answer_as_hp5590 (SANE_Int type, SANE_Int value, SANE_Int index,
                   SANE_Int length, SANE_Byte *data)
 {
-  enum { HEADER = 0x8f, UNDERSTOOD = 0x8e, LAST_COMMAND = 0xc5 };
-  static SANE_Byte answer[256], last_command;
+  enum
+  {
+    HEADER = 0x8f, UNDERSTOOD = 0x8e, LAST_COMMAND = 0xc5, INIT = 0x12,
+    DATA_STATUS = 0x01, IMAGE_PARAMS = 0x34, MAP = 0x2a, REVERSE_MAP = 0x2b,
+    READ_COUNT = 0xf0, WRITE_COUNT = 0xf1,
+  };
+  static SANE_Byte answer[256], last_command, scan_count[8];
   static size_t told;
+  static int to_come; /* bytes of the command's data */
 
   if (type & 0x80)
     {
@@ -1262,16 +1299,39 @@ answer_as_hp5590 (SANE_Int type, SANE_Int value, SANE_Int index,
           told += (size_t) length;
         }
     }
+  else if (value == HEADER && to_come > 0)
+    {
+      if (last_command == WRITE_COUNT)
+        memcpy (scan_count, data, (size_t) length);
+      to_come -= length;
+    }
   else if (value == HEADER && length == 8)
     {
       memset (answer, 0, sizeof answer);
       told = 0;
       if (data[3] == LAST_COMMAND)
-        answer[0] = last_command;
-      else
-        last_command = data[3];
-      if (data[6] == 50)
-        memcpy (answer + 1, "SILITEKIPenguin", 15);
+        {
+          answer[0] = last_command;
+          return;
+        }
+      last_command = data[3];
+      if (!(data[0] & 0x80))
+        to_come = data[6] | data[7] << 8;
+      if (last_command == INIT)
+        /* With a feeder, 2400 dpi, 20400 by 28128 pixels.  */
+        memcpy (answer, "\x02SILITEKIPenguin\0\0\0\0\0\0\0\0\0"
+                        "0.067\x09\x60\x09\x60\x4f\xb0\x6d\xe0", 38);
+      else if (last_command == MAP || last_command == REVERSE_MAP)
+        {
+          answer[0] = 0x24; /* go on with a bulk transfer */
+          to_come = 0;
+        }
+      else if (last_command == IMAGE_PARAMS)
+        answer[0] = 0xc0;
+      else if (last_command == READ_COUNT)
+        memcpy (answer, scan_count, sizeof scan_count);
+      else if (last_command == DATA_STATUS)
+        answer[0] = port.says_empty ? 0 : 0x40;
     }
 }
 
@@ -1485,6 +1545,49 @@ hp5590_opens_its_scanner_after_one_of_another_backend (void)
       CHECK_EQ (port.strays, 0);
       if (status == SANE_STATUS_GOOD)
         engine_close (h);
+    }
+  port.attached = 0;
+}
+
+/* hp5590 reads ahead: with the first Page of a stack of short sheets, all of the
+   second sheet and the head of the third.  Each Page is white as far as its sheet
+   goes, up to its edge, and then black, as the backend is asked for.  */
+static void
+hp5590_gives_each_short_sheet_of_a_stack_its_page (void)
+{
+  enum { PAGE_ROWS = 1400 };
+  /* After the last sheet has been read ahead, the scanner may have nothing
+     left.  */
+  static const struct { int sheets, says_empty; } stacks[] = { { 6, 0 }, { 2, 1 } };
+  uint64_t expected = FNV1A_START;
+  size_t i;
+  int n;
+
+  for (n = 0; n < PAGE_ROWS * SHEET_ROW_BYTES; n++)
+    expected = fnv1a (expected, n < SHEET_ROWS * SHEET_ROW_BYTES ? 0 : 0xff);
+  for (i = 0; i < sizeof stacks / sizeof stacks[0]; i++)
+    {
+      attach_scanner (0x03f0, 0x1705);
+      port.is_hp5590 = 1;
+      port.sheets = stacks[i].sheets;
+      CHECK_EQ (engine_open_usb ("hp5590", descriptor (40), &engine),
+                SANE_STATUS_GOOD);
+      backend = engine->backend;
+      handle = engine->sane;
+      set_string (SANE_NAME_SCAN_SOURCE, "ADF");
+      set_string (SANE_NAME_SCAN_MODE, SANE_VALUE_SCAN_MODE_LINEART);
+      set_number (SANE_NAME_SCAN_RESOLUTION, 100);
+      set_string ("trailing-lines-mode", "black");
+      for (n = 0; n < stacks[i].sheets; n++)
+        {
+          page_reader r;
+
+          CHECK_EQ (stream_page (&r, -1), SANE_STATUS_GOOD);
+          CHECK_EQ (r.frames[0].bytes, PAGE_ROWS * SHEET_ROW_BYTES);
+          CHECK (r.frames[0].hash == expected);
+          port.says_empty = stacks[i].says_empty;
+        }
+      engine_close (engine);
     }
   port.attached = 0;
 }
@@ -1918,6 +2021,8 @@ static const struct
     every_release_backend_looks_for_the_scanner_on_each_descriptor },
   { "hp5590_opens_its_scanner_after_one_of_another_backend",
     hp5590_opens_its_scanner_after_one_of_another_backend },
+  { "hp5590_gives_each_short_sheet_of_a_stack_its_page",
+    hp5590_gives_each_short_sheet_of_a_stack_its_page },
   { "hp_open_ends_with_an_error_when_its_scanner_falls_silent",
     hp_open_ends_with_an_error_when_its_scanner_falls_silent },
   { "hp_opens_or_ends_with_an_error_when_answers_are_empty",

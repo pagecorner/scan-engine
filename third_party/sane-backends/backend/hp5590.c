@@ -1476,6 +1476,33 @@ SANE_Status sane_get_parameters (SANE_Handle handle,
   return SANE_STATUS_GOOD;
 }
 
+/******************************************************************************
+ * Return the size of a line as the scanner sends it. Its last byte is not 0 in
+ * the last line of a page.
+ */
+static unsigned int
+raw_line_size (struct hp5590_scanner *scanner, unsigned int bytes_per_line)
+{
+  /* In 48 bit mode the last-line indicator pixel has only 3 bytes instead of 6. */
+  return (scanner->depth == DEPTH_COLOR_48) ? bytes_per_line - 3 : bytes_per_line;
+}
+
+/******************************************************************************
+ * Return the size of the stored next page data up to the end of the first
+ * last-line in it, or 0 if there is none.
+ */
+static unsigned int
+next_page_data_until_eop (struct hp5590_scanner *scanner, unsigned int line_size)
+{
+  for (unsigned int pos = scanner->adf_next_page_lines_data_rpos + line_size;
+       pos <= scanner->adf_next_page_lines_data_size; pos += line_size)
+    {
+      if (scanner->adf_next_page_lines_data[pos - 1] != 0)
+        return pos - scanner->adf_next_page_lines_data_rpos;
+    }
+  return 0;
+}
+
 /******************************************************************************/
 SANE_Status
 sane_start (SANE_Handle handle)
@@ -1525,7 +1552,25 @@ sane_start (SANE_Handle handle)
     {
       DBG (DBG_verbose, "%s: Scanner is scanning, check if more data is available\n",
            __func__);
+      ret = calc_image_params (scanner, NULL, NULL, &bytes_per_line, NULL, NULL);
+      if (ret != SANE_STATUS_GOOD)
+        return ret;
+      unsigned int line_size = raw_line_size (scanner, bytes_per_line);
+
+      /* Further lines with the indicator pixel, directly after the last-line of
+       * the previous page, do not end the next page.
+       */
+      for (unsigned int pos = scanner->adf_next_page_lines_data_rpos + line_size;
+           pos <= scanner->adf_next_page_lines_data_size && scanner->adf_next_page_lines_data[pos - 1] != 0;
+           pos += line_size)
+        scanner->adf_next_page_lines_data[pos - 1] = 0;
+
       ret = hp5590_is_data_available (scanner->dn, scanner->proto_flags);
+      if (ret == SANE_STATUS_NO_DOCS && next_page_data_until_eop (scanner, line_size) > scanner->dpi * line_size)
+        {
+          /* A whole page, of more than one inch, is left in the stored data. */
+          ret = SANE_STATUS_GOOD;
+        }
       if (ret == SANE_STATUS_GOOD)
         {
           DBG (DBG_verbose, "%s: More data is available\n", __func__);
@@ -1844,9 +1889,10 @@ convert_gray_and_lineart (struct hp5590_scanner *scanner, SANE_Byte *data, SANE_
                   DBG (DBG_verbose, "ADF between pages: Save n=%u next page lines in buffer.\n", n_rest_lines);
                 }
               DBG (DBG_verbose, "ADF between pages: Store line %u of %u.\n", i, lines);
-              invert_negative_colors (buf, bytes_per_line, scanner);
+              /* Store raw data. It is converted when the next page is read. */
               memcpy (scanner->adf_next_page_lines_data + scanner->adf_next_page_lines_data_wpos, buf, bytes_per_line);
               scanner->adf_next_page_lines_data_wpos += bytes_per_line;
+              invert_negative_colors (buf, bytes_per_line, scanner);
             }
 
           if (scanner->eop_trailing_lines_mode != TRAILING_LINES_MODE_RAW)
@@ -2084,7 +2130,7 @@ convert_to_rgb (struct hp5590_scanner *scanner, SANE_Byte *data, SANE_Int size)
               if (! scanner->adf_next_page_lines_data)
                 {
                   unsigned int n_rest_lines = lines - j;
-                  unsigned int buf_size = n_rest_lines * bytes_per_line;
+                  unsigned int buf_size = n_rest_lines * bytes_per_line_limit;
                   scanner->adf_next_page_lines_data = malloc(buf_size);
                   if (! scanner->adf_next_page_lines_data)
                     return SANE_STATUS_NO_MEM;
@@ -2094,9 +2140,10 @@ convert_to_rgb (struct hp5590_scanner *scanner, SANE_Byte *data, SANE_Int size)
                   DBG (DBG_verbose, "ADF between pages: Save n=%u next page lines in buffer.\n", n_rest_lines);
                 }
               DBG (DBG_verbose, "ADF between pages: Store line %u of %u.\n", j, lines);
+              /* Store raw data. It is converted when the next page is read. */
+              memcpy (scanner->adf_next_page_lines_data + scanner->adf_next_page_lines_data_wpos, ptr, bytes_per_line_limit);
+              scanner->adf_next_page_lines_data_wpos += bytes_per_line_limit;
               invert_negative_colors (buf, bytes_per_line, scanner);
-              memcpy (scanner->adf_next_page_lines_data + scanner->adf_next_page_lines_data_wpos, buf, bytes_per_line);
-              scanner->adf_next_page_lines_data_wpos += bytes_per_line;
             }
 
           if (scanner->eop_trailing_lines_mode != TRAILING_LINES_MODE_RAW)
@@ -2265,6 +2312,7 @@ sane_read_internal (struct hp5590_scanner * scanner, SANE_Byte * data,
     }
 
   int read_from_scanner = 1;
+  int convert_data = 1;
   if ((scanner->source == SOURCE_ADF) || (scanner->source == SOURCE_ADF_DUPLEX))
     {
       if (scanner->eop_last_line_data)
@@ -2286,19 +2334,26 @@ sane_read_internal (struct hp5590_scanner * scanner, SANE_Byte * data,
                 scanner->eop_last_line_data_rpos = 0;
             }
           read_from_scanner = (wpos == 0);
+          convert_data = read_from_scanner;
           DBG (DBG_verbose, "ADF use last-line data, wlength=%u, length=%u\n", wpos, scan_data_length);
         }
       else if (scanner->adf_next_page_lines_data)
         {
           /* Scanner is in ADF mode at start of next page and already some next
            * page data is available from earlier read operation. Return this
-           * data.
+           * data, but nothing after a last-line in it: That is data of one more
+           * page.
            */
+          unsigned int line_size = raw_line_size (scanner, bytes_per_line);
+          unsigned int max_size = scan_data_length / bytes_per_line * line_size;
+          unsigned int eop_size = next_page_data_until_eop (scanner, line_size);
+          if (eop_size > 0)
+            max_size = MY_MIN(max_size, eop_size);
           unsigned int wpos = 0;
-          while ((wpos < (unsigned int) scan_data_length) &&
+          while ((wpos < max_size) &&
                  (scanner->adf_next_page_lines_data_rpos < scanner->adf_next_page_lines_data_size))
             {
-              unsigned int n1 = scan_data_length - wpos;
+              unsigned int n1 = max_size - wpos;
               unsigned int n2 = scanner->adf_next_page_lines_data_size - scanner->adf_next_page_lines_data_rpos;
               n1 = (n1 < n2) ? n1 : n2;
               memcpy (scan_data + wpos, scanner->adf_next_page_lines_data + scanner->adf_next_page_lines_data_rpos, n1);
@@ -2313,7 +2368,7 @@ sane_read_internal (struct hp5590_scanner * scanner, SANE_Byte * data,
                   scanner->adf_next_page_lines_data_wpos = 0;
                 }
             }
-          scan_data_length = wpos;
+          scan_data_length = wpos / line_size * bytes_per_line;
           read_from_scanner = (wpos == 0);
           DBG (DBG_verbose, "ADF use next-page data, wlength=%u, length=%u\n", wpos, scan_data_length);
         }
@@ -2330,7 +2385,10 @@ sane_read_internal (struct hp5590_scanner * scanner, SANE_Byte * data,
           scanner->scanning = SANE_FALSE;
           return ret;
         }
+    }
 
+  if (convert_data)
+    {
       /* Look for last-line indicator pixels in convert functions.
        * If found:
        *   - Overwrite indicator pixel with neighboring color (optional).

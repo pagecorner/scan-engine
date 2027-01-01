@@ -38,6 +38,7 @@ foreach(name
     second_usb_handle_is_busy_until_the_first_closes
     every_release_backend_looks_for_the_scanner_on_each_descriptor
     hp5590_opens_its_scanner_after_one_of_another_backend
+    hp5590_gives_each_short_sheet_of_a_stack_its_page
     hp_open_ends_with_an_error_when_its_scanner_falls_silent
     hp_opens_or_ends_with_an_error_when_answers_are_empty
     hp_reads_once_more_after_each_empty_answer
