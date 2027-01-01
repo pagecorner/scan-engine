@@ -40,6 +40,9 @@ foreach(name
     hp5590_opens_its_scanner_after_one_of_another_backend
     hp_open_ends_with_an_error_when_its_scanner_falls_silent
     hp_opens_or_ends_with_an_error_when_answers_are_empty
+    hp_reads_once_more_after_each_empty_answer
+    hp_waits_once_for_more_after_an_empty_answer
+    hp_asks_another_scanner_of_the_same_name_for_its_model
     hp_scanner_that_does_not_know_an_option_opens_without_it
     log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page
     log_message_is_one_whole_line_that_leaves_errno_alone

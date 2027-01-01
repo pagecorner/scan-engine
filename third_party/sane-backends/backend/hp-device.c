@@ -357,6 +357,10 @@ hp_nonscsi_device_new (HpDevice * newp, const char * devname, HpConnect connect)
   this->sanedev.vendor = "Hewlett-Packard";
   this->sanedev.type   = "flatbed scanner";
 
+  /* Forget the model probed last. Under this name, it is that of another
+   * scanner, from before sane_exit, or the probes went wrong */
+  free (last_device);
+  last_device = NULL;
   status = sanei_hp_device_probe_model (&(this->compat), scsi, 0, &model_name);
   if (!FAILED(status))
   {
@@ -376,8 +380,6 @@ hp_nonscsi_device_new (HpDevice * newp, const char * devname, HpConnect connect)
     {
       DBG(1, "hp_nonscsi_device_new: %s: probe failed (%s)\n",
 	  devname, sane_strstatus(status));
-      free (last_device);	/* Forget its model, which may be wrong */
-      last_device = NULL;
       sanei_hp_data_destroy(this->data);
       sanei_hp_free((void *)this->sanedev.name);
       sanei_hp_free((void *)this->sanedev.model);

@@ -911,10 +911,12 @@ usb_fd_is_closed_when_no_device_opens (void)
 static struct
 {
   int attached;
+  const char *node; /* what stands in for its device node */
   SANE_Word vendor, product;
   int answers;     /* control messages, with zeros */
   int is_hp5590;   /* answers them as a scanner of hp5590 */
   int speaks_scl;  /* answers inquiries */
+  int model;       /* the number by which hp asks for its model */
   int unknown;     /* the number of a setting or of data that it does not
                       know; -1 for none */
   int error;       /* it has one to tell */
@@ -926,6 +928,12 @@ static struct
   int failed;      /* so many have */
   int empty_from;  /* the first transfer from which on its answers are empty;
                       0 for none */
+  int is_late;     /* each answer comes only with the second read of it, and the
+                      first one is empty */
+  int reads;       /* of the answer to the last inquiry */
+  int most_reads;  /* of one answer */
+  int waits;       /* reads for which there was no answer: each takes as long
+                      as a transfer may */
   int users;       /* of sanei_usb: without any it finds no device */
   const char *name; /* empty while the Engine has no descriptor for it */
   int found;       /* by a scan */
@@ -946,6 +954,7 @@ attach_scanner (SANE_Word vendor, SANE_Word product)
 {
   memset (&port, 0, sizeof port);
   port.attached = 1;
+  port.node = "/dev/null";
   port.vendor = vendor;
   port.product = product;
   port.unknown = -1;
@@ -1113,14 +1122,14 @@ __wrap_sanei_usb_get_vendor_product_byname (SANE_String_Const name,
 
 /* An SCL inquiry is "<escape>*s<number><letter>".  The answer repeats that with
    another letter and goes on with a number, with data after their length, or
-   with N for what the scanner does not know.  This one is of one model that hp
-   asks for.  All its settings have the same lowest, highest and present value.
-   Before it is sent data, it is told their number ("<escape>*a<number>D"), and
-   has an error when it does not know that.  */
+   with N for what the scanner does not know.  This one is of one of the models
+   that hp asks for.  All its settings have the same lowest, highest and present
+   value.  Before it is sent data, it is told their number
+   ("<escape>*a<number>D"), and has an error when it does not know that.  */
 enum
 {
   SCL_DITHER_DATA = 0, SCL_MATRIX_DATA = 2, /* else the 10-bit matrix */
-  SCL_MODEL = 16, SCL_ADF = 24, SCL_ERRORS = 257,
+  SCL_MODEL_4100C = 16, SCL_MODEL_63X0C = 32, SCL_ADF = 24, SCL_ERRORS = 257,
 };
 
 static void
@@ -1140,8 +1149,8 @@ answer_inquiry (int number, char letter)
       memset (end, 1, (size_t) data);
       end += data;
     }
-  else if (number == SCL_MODEL)
-    end += sprintf (end, "5W6290A");
+  else if (number == port.model)
+    end += sprintf (end, number == SCL_MODEL_4100C ? "5W6290A" : "5W6300A");
   else if (number == SCL_ADF)
     end += sprintf (end, "1V");
   else if (number < SCL_ERRORS)
@@ -1152,6 +1161,7 @@ answer_inquiry (int number, char letter)
     end += sprintf (end, "%dV",
                     letter == 'L' ? 0 : letter == 'H' ? 2000 : 100);
   port.answer_length = (size_t) (end - port.answer);
+  port.reads = 0;
 }
 
 /* Counts the next transfer of a scanner that speaks SCL, and says whether it
@@ -1205,6 +1215,14 @@ __wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *data, size_t *size)
 
   if (!port.attached)
     return __real_sanei_usb_read_bulk (dn, data, size);
+  if (++port.reads > port.most_reads)
+    port.most_reads = port.reads;
+  if (port.is_late && port.reads == 1)
+    {
+      *size = 0;
+      return SANE_STATUS_EOF;
+    }
+  port.waits += port.answer_length == 0;
   if (!port.speaks_scl || next_transfer_fails () || !port.answer_length)
     {
       port.answer_length = 0;
@@ -1365,11 +1383,12 @@ second_usb_handle_is_busy_until_the_first_closes (void)
 }
 
 /* A descriptor with this NUMBER, which engine_open_usb closes.  The same device
-   node is behind each, so that the scanner has stayed attached.  */
+   node is behind each, so that the scanner has stayed attached, unless the test
+   gives it another one.  */
 static int
 descriptor (int number)
 {
-  int fd = open ("/dev/null", O_RDWR);
+  int fd = open (port.node, O_RDWR);
 
   if (fd < 0 || dup2 (fd, number) != number)
     abort ();
@@ -1411,6 +1430,7 @@ every_release_backend_looks_for_the_scanner_on_each_descriptor (void)
     {
       attach_scanner (scanners[i].vendor, scanners[i].product);
       port.speaks_scl = scanners[i].speaks_scl;
+      port.model = SCL_MODEL_4100C;
       port.most_opens = scanners[i].most_opens;
       for (j = 0; j < sizeof numbers / sizeof numbers[0]; j++)
         {
@@ -1496,10 +1516,17 @@ describe_options (engine_handle *h, option_text text)
 }
 
 static void
+attach_hp_model (SANE_Word product, int model)
+{
+  attach_scanner (0x03f0, product);
+  port.speaks_scl = 1;
+  port.model = model;
+}
+
+static void
 attach_hp_scanner (void)
 {
-  attach_scanner (0x03f0, 0x0101);
-  port.speaks_scl = 1;
+  attach_hp_model (0x0101, SCL_MODEL_4100C);
 }
 
 /* Opens hp's scanner on a descriptor of that NUMBER, describes what it offers
@@ -1592,6 +1619,68 @@ hp_opens_or_ends_with_an_error_when_answers_are_empty (void)
         check_next_open (number, all, "empty answers from transfer", n);
     }
   CHECK_EQ (status, SANE_STATUS_GOOD); /* only the last answer was empty */
+  port.attached = 0;
+}
+
+/* A scanner that is asked too early each time offers all it has: hp reads once
+   more after each empty answer, whichever came before it.  */
+static void
+hp_reads_once_more_after_each_empty_answer (void)
+{
+  option_text all, options;
+
+  attach_hp_scanner ();
+  CHECK_EQ (open_hp (40, all), SANE_STATUS_GOOD);
+  CHECK_EQ (port.most_reads, 1);
+  port.is_late = 1;
+  CHECK_EQ (open_hp (41, options), SANE_STATUS_GOOD);
+  CHECK (strcmp (options, all) == 0);
+  CHECK_EQ (port.most_reads, 2);
+  port.attached = 0;
+}
+
+/* When nothing follows an empty answer, hp waits in vain at the second read.
+   It does so once in an open, not for each answer.  */
+static void
+hp_waits_once_for_more_after_an_empty_answer (void)
+{
+  option_text options;
+  int n, count;
+
+  attach_hp_scanner ();
+  CHECK_EQ (open_hp (40, options), SANE_STATUS_GOOD);
+  count = port.transfers;
+  for (n = 1; n <= count; n++)
+    {
+      port.waits = 0;
+      port.empty_from = n;
+      open_hp (40 + n % 2, options);
+      if (port.waits != 1)
+        {
+          fprintf (stderr, "empty answers from transfer %d: %d waits\n", n,
+                   port.waits);
+          failures++;
+        }
+    }
+  port.attached = 0;
+}
+
+/* The system makes another device node for the second scanner, so the Engine
+   starts hp anew.  hp may not take it for the first, which had the same name.  */
+static void
+hp_asks_another_scanner_of_the_same_name_for_its_model (void)
+{
+  option_text alone, options;
+
+  attach_hp_model (0x0601, SCL_MODEL_63X0C);
+  CHECK_EQ (open_hp (41, alone), SANE_STATUS_GOOD);
+  attach_hp_scanner ();
+  CHECK_EQ (open_hp (40, options), SANE_STATUS_GOOD);
+  CHECK (strcmp (options, alone) != 0);
+  attach_hp_model (0x0601, SCL_MODEL_63X0C);
+  port.node = "/dev/zero";
+  CHECK_EQ (open_hp (40, options), SANE_STATUS_GOOD);
+  CHECK (strcmp (options, alone) == 0);
   port.attached = 0;
 }
 
@@ -1833,6 +1922,12 @@ static const struct
     hp_open_ends_with_an_error_when_its_scanner_falls_silent },
   { "hp_opens_or_ends_with_an_error_when_answers_are_empty",
     hp_opens_or_ends_with_an_error_when_answers_are_empty },
+  { "hp_reads_once_more_after_each_empty_answer",
+    hp_reads_once_more_after_each_empty_answer },
+  { "hp_waits_once_for_more_after_an_empty_answer",
+    hp_waits_once_for_more_after_an_empty_answer },
+  { "hp_asks_another_scanner_of_the_same_name_for_its_model",
+    hp_asks_another_scanner_of_the_same_name_for_its_model },
   { "hp_scanner_that_does_not_know_an_option_opens_without_it",
     hp_scanner_that_does_not_know_an_option_opens_without_it },
   { "log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page",

@@ -111,6 +111,7 @@ struct hp_scsi_s
 
     hp_bool_t	opening;	/* see sanei_hp_scsi_set_opening() */
     hp_bool_t	silent;
+    hp_bool_t	reread_failed;	/* nothing came after an empty answer */
 
     /* Output buffering */
     hp_byte_t	buf[HP_SCSI_BUFSIZ];
@@ -344,7 +345,10 @@ hp_nonscsi_read (HpScsi this, hp_byte_t *data, size_t *len, HpConnect connect,
   int __sane_unused__ isResponse)
 
 {int n = -1;
- static int retries = -1;
+ static int retries = -1;	/* left for all reads together */
+ static int max_retries;
+ int left;			/* for this read, if it brings an empty answer */
+ hp_bool_t failed, was_empty = 0;
  size_t save_len = *len;
  SANE_Status status = SANE_STATUS_GOOD;
 
@@ -359,7 +363,9 @@ hp_nonscsi_read (HpScsi this, hp_byte_t *data, size_t *len, HpConnect connect,
      if (sscanf (eptr, "%d", &retries) != 1) retries = 1; /* Restore default */
      else if (retries < 0) retries = 0; /* Allow no retries here */
    }
+   max_retries = retries;
  }
+ left = (this->opening && !this->reread_failed) ? max_retries : 0;
 
  for (;;) /* Retry on EOF */
  {
@@ -386,16 +392,27 @@ hp_nonscsi_read (HpScsi this, hp_byte_t *data, size_t *len, HpConnect connect,
        n = -1;
        break;
    }
-   if ((n != 0) || (retries <= 0)) break;
-   retries--;
+   failed = (n < 0) || (FAILED(status) && (status != SANE_STATUS_EOF));
+   if (n != 0) break;
+   if (retries > 0) retries--;
+   else if (failed || (left <= 0)) break;
+   if (!failed)
+   {
+     was_empty = 1;
+     left--;
+   }
    usleep (100*1000);  /* sleep 0.1 seconds */
    *len = save_len;    /* Restore value */
  }
 
- /* An empty answer (EOF) is no silence: a scanner asked too early may send one */
- if (   this->opening
-     && ((n < 0) || (FAILED(status) && (status != SANE_STATUS_EOF))))
-   this->silent = 1;
+ /* An empty answer (EOF) is no silence: a scanner asked too early may send one.
+  * When the read after it fails, it was the answer. Such a read may take as
+  * long as a transfer can, so this connection reads no empty answer again. */
+ if (this->opening && failed)
+ {
+   if (was_empty) this->reread_failed = 1;
+   else this->silent = 1;
+ }
 
  if (n == 0) return SANE_STATUS_EOF;
  else if (n < 0) return SANE_STATUS_IO_ERROR;
@@ -724,7 +741,8 @@ sanei_hp_scsi_devicename (HpScsi this)
 
 /* For a connection that only serves to open the device; of no effect for SCSI.
  * After the first transfer that fails, nothing more is sent: each command fails
- * at once. The probes go on even so, because they take a failure for a command
+ * at once. (Not so after a second read for an empty answer: that one may fail.)
+ * The probes go on even so, because they take a failure for a command
  * that the scanner does not support. To such a command it answers, though, so
  * whoever opens it has to ask sanei_hp_scsi_is_silent() in the end. */
 void
