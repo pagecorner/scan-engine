@@ -37,6 +37,7 @@ foreach(name
     usb_open_without_an_fd_is_refused_and_leaves_usb_free
     second_usb_handle_is_busy_until_the_first_closes
     every_release_backend_looks_for_the_scanner_on_each_descriptor
+    hp5590_opens_its_scanner_after_one_of_another_backend
     hp_open_ends_with_an_error_when_its_scanner_falls_silent
     hp_opens_or_ends_with_an_error_when_answers_are_empty
     hp_scanner_that_does_not_know_an_option_opens_without_it

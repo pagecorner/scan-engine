@@ -409,10 +409,16 @@ attach_usb_device (SANE_String_Const devname,
     return SANE_STATUS_NO_MEM;
   memset (scanner, 0, sizeof(struct hp5590_scanner));
 
+  /* sanei_usb frees devname when it stores another device */
+  scanner->sane.name = strdup (devname);
+  if (!scanner->sane.name)
+    {
+      free (scanner);
+      return SANE_STATUS_NO_MEM;
+    }
   scanner->sane.model = info->model;
   scanner->sane.vendor = "HP";
   scanner->sane.type = info->kind;
-  scanner->sane.name = devname;
   scanner->dn = dn;
   scanner->proto_flags = hp5590_model->proto_flags;
   scanner->info = info;
@@ -566,6 +572,7 @@ void sane_exit (void)
         ptr->color_shift_buffered_lines2 = 0;
       }
       pnext = ptr->next;
+      free ((void *) ptr->sane.name);
       free (ptr);
     }
 }

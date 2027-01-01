@@ -907,12 +907,13 @@ usb_fd_is_closed_when_no_device_opens (void)
    the linked code's calls of these functions here (--wrap in CMakeLists.txt).
    As sanei_usb does on Android, the stub names the scanner after the number of
    its file descriptor, finds it only in a scan after it was given that, and
-   opens it by no other name.  */
+   opens it by no other name.  The name is sanei_usb's: see store_name.  */
 static struct
 {
   int attached;
   SANE_Word vendor, product;
   int answers;     /* control messages, with zeros */
+  int is_hp5590;   /* answers them as a scanner of hp5590 */
   int speaks_scl;  /* answers inquiries */
   int unknown;     /* the number of a setting or of data that it does not
                       know; -1 for none */
@@ -926,7 +927,7 @@ static struct
   int empty_from;  /* the first transfer from which on its answers are empty;
                       0 for none */
   int users;       /* of sanei_usb: without any it finds no device */
-  char name[40];   /* empty while the Engine has no descriptor for it */
+  const char *name; /* empty while the Engine has no descriptor for it */
   int found;       /* by a scan */
   int is_open;
   int opens;       /* so far */
@@ -948,6 +949,27 @@ attach_scanner (SANE_Word vendor, SANE_Word product)
   port.vendor = vendor;
   port.product = product;
   port.unknown = -1;
+  port.name = "";
+}
+
+/* sanei_usb frees the name of a device when it stores one of another name.
+   Here such a name is cleared, and its memory is not used again soon: a backend
+   that has kept no copy of it then always fails.  */
+static const char *
+store_name (int fd)
+{
+  static char names[8][40];
+  static int stored;
+  char name[sizeof names[0]];
+
+  snprintf (name, sizeof name, "libusb:android:%d", fd);
+  if (strcmp (names[stored], name) != 0)
+    {
+      names[stored][0] = '\0';
+      stored = (stored + 1) % (int) (sizeof names / sizeof names[0]);
+      strcpy (names[stored], name);
+    }
+  return names[stored];
 }
 
 /* The backends wait between transfers; no stub needs that.  */
@@ -967,10 +989,8 @@ __wrap_sanei_usb_set_android_fd (int fd)
       __real_sanei_usb_set_android_fd (fd);
       return;
     }
-  port.name[0] = '\0';
+  port.name = fd >= 0 ? store_name (fd) : "";
   port.found = port.is_open = 0;
-  if (fd >= 0)
-    snprintf (port.name, sizeof port.name, "libusb:android:%d", fd);
 }
 
 void __real_sanei_usb_scan_devices (void);
@@ -1202,6 +1222,41 @@ __wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *data, size_t *size)
   return status;
 }
 
+/* hp5590 wraps its commands: it sends a header with the command and the length
+   of the answer, asks whether that was understood, and reads the answer in
+   pieces.  Afterwards it asks for the last command.  The scanner says what it is
+   in its answer of 50 bytes, and answers the rest with zeros.  */
+static void
+answer_as_hp5590 (SANE_Int type, SANE_Int value, SANE_Int index,
+                  SANE_Int length, SANE_Byte *data)
+{
+  enum { HEADER = 0x8f, UNDERSTOOD = 0x8e, LAST_COMMAND = 0xc5 };
+  static SANE_Byte answer[256], last_command;
+  static size_t told;
+
+  if (type & 0x80)
+    {
+      if (value == UNDERSTOOD)
+        data[0] = index == 0x20;
+      else
+        {
+          memcpy (data, answer + told, (size_t) length);
+          told += (size_t) length;
+        }
+    }
+  else if (value == HEADER && length == 8)
+    {
+      memset (answer, 0, sizeof answer);
+      told = 0;
+      if (data[3] == LAST_COMMAND)
+        answer[0] = last_command;
+      else
+        last_command = data[3];
+      if (data[6] == 50)
+        memcpy (answer + 1, "SILITEKIPenguin", 15);
+    }
+}
+
 SANE_Status __real_sanei_usb_control_msg (SANE_Int, SANE_Int, SANE_Int,
                                           SANE_Int, SANE_Int, SANE_Int,
                                           SANE_Byte *);
@@ -1213,6 +1268,11 @@ __wrap_sanei_usb_control_msg (SANE_Int dn, SANE_Int type, SANE_Int request,
   if (!port.attached)
     return __real_sanei_usb_control_msg (dn, type, request, value, index,
                                          length, data);
+  if (port.is_hp5590)
+    {
+      answer_as_hp5590 (type, value, index, length, data);
+      return SANE_STATUS_GOOD;
+    }
   if (!port.answers)
     return SANE_STATUS_IO_ERROR;
   memset (data, 0, (size_t) length);
@@ -1370,6 +1430,41 @@ every_release_backend_looks_for_the_scanner_on_each_descriptor (void)
               failures++;
             }
         }
+    }
+  port.attached = 0;
+}
+
+/* Two scanners on a hub, which both stay attached: the Engine lets hp5590 keep
+   what it knows of its own, while sanei_usb has stored the other one.  */
+static void
+hp5590_opens_its_scanner_after_one_of_another_backend (void)
+{
+  static const struct
+  {
+    const char *backend;
+    SANE_Word vendor, product;
+    int number;
+  } jobs[] = {
+    { "hp5590", 0x03f0, 0x1705, 40 },
+    { "pixma", 0x04a9, 0x173a, 41 },
+    { "hp5590", 0x03f0, 0x1705, 40 },
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof jobs / sizeof jobs[0]; i++)
+    {
+      engine_handle *h;
+      SANE_Status status;
+
+      attach_scanner (jobs[i].vendor, jobs[i].product);
+      port.is_hp5590 = strcmp (jobs[i].backend, "hp5590") == 0;
+      port.answers = 1;
+      status = engine_open_usb (jobs[i].backend, descriptor (jobs[i].number),
+                                &h);
+      CHECK_EQ (status, SANE_STATUS_GOOD);
+      CHECK_EQ (port.strays, 0);
+      if (status == SANE_STATUS_GOOD)
+        engine_close (h);
     }
   port.attached = 0;
 }
@@ -1732,6 +1827,8 @@ static const struct
     second_usb_handle_is_busy_until_the_first_closes },
   { "every_release_backend_looks_for_the_scanner_on_each_descriptor",
     every_release_backend_looks_for_the_scanner_on_each_descriptor },
+  { "hp5590_opens_its_scanner_after_one_of_another_backend",
+    hp5590_opens_its_scanner_after_one_of_another_backend },
   { "hp_open_ends_with_an_error_when_its_scanner_falls_silent",
     hp_open_ends_with_an_error_when_its_scanner_falls_silent },
   { "hp_opens_or_ends_with_an_error_when_answers_are_empty",
