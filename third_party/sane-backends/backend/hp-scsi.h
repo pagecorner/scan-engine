@@ -53,6 +53,8 @@ hp_byte_t * sanei_hp_scsi_inq        (HpScsi this);
 const char *sanei_hp_scsi_model	     (HpScsi this);
 const char *sanei_hp_scsi_vendor     (HpScsi this);
 const char *sanei_hp_scsi_devicename (HpScsi this);
+void	    sanei_hp_scsi_set_opening (HpScsi this);
+hp_bool_t   sanei_hp_scsi_is_silent  (HpScsi this);
 
 SANE_Status sanei_hp_scsi_pipeout    (HpScsi this, int outfd,
                                       HpProcessData *pdescr);

@@ -44,6 +44,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -913,6 +914,17 @@ static struct
   SANE_Word vendor, product;
   int answers;     /* control messages, with zeros */
   int speaks_scl;  /* answers inquiries */
+  int unknown;     /* the number of a setting or of data that it does not
+                      know; -1 for none */
+  int error;       /* it has one to tell */
+  char asked[11000]; /* whether it was asked for the setting or data of a
+                        number; hp's highest is 10970 */
+  int transfers;   /* so far, when it speaks SCL */
+  int silent_from; /* the first of them that fails; 0 for none */
+  int silent_to;   /* the last one */
+  int failed;      /* so many have */
+  int empty_from;  /* the first transfer from which on its answers are empty;
+                      0 for none */
   int users;       /* of sanei_usb: without any it finds no device */
   char name[40];   /* empty while the Engine has no descriptor for it */
   int found;       /* by a scan */
@@ -920,7 +932,8 @@ static struct
   int opens;       /* so far */
   int most_opens;  /* that succeed; 0 for no limit */
   int strays;      /* opens by another name, while it has one */
-  char answer[32]; /* to the last inquiry */
+  char answer[128]; /* to the last inquiry */
+  size_t answer_length;
 } port;
 
 /* No device of sanei_usb's own: those of its functions that are not replaced
@@ -934,6 +947,15 @@ attach_scanner (SANE_Word vendor, SANE_Word product)
   port.attached = 1;
   port.vendor = vendor;
   port.product = product;
+  port.unknown = -1;
+}
+
+/* The backends wait between transfers; no stub needs that.  */
+int __real_usleep (useconds_t);
+int
+__wrap_usleep (useconds_t time)
+{
+  return port.attached ? 0 : __real_usleep (time);
 }
 
 void __real_sanei_usb_set_android_fd (int);
@@ -1069,19 +1091,58 @@ __wrap_sanei_usb_get_vendor_product_byname (SANE_String_Const name,
                                                          product);
 }
 
-/* An SCL inquiry is "<escape>*s<number><letter>", and the answer repeats that
-   with another letter.  This scanner is as none of the models that the lower
-   numbers ask for, and has no errors.  To the rest, its settings, it gives a
-   number: the lowest and the highest value, or the present one.  */
-#define SCL_ERRORS 257
-
-static const char *
-scl_value (int number, char letter)
+/* An SCL inquiry is "<escape>*s<number><letter>".  The answer repeats that with
+   another letter and goes on with a number, with data after their length, or
+   with N for what the scanner does not know.  This one is of one model that hp
+   asks for.  All its settings have the same lowest, highest and present value.
+   Before it is sent data, it is told their number ("<escape>*a<number>D"), and
+   has an error when it does not know that.  */
+enum
 {
-  if (number < SCL_ERRORS)
-    return "N";
-  return number == SCL_ERRORS || letter == 'L' ? "0V"
-         : letter == 'H' ? "2000V" : "100V";
+  SCL_DITHER_DATA = 0, SCL_MATRIX_DATA = 2, /* else the 10-bit matrix */
+  SCL_MODEL = 16, SCL_ADF = 24, SCL_ERRORS = 257,
+};
+
+static void
+answer_inquiry (int number, char letter)
+{
+  int data = number == SCL_DITHER_DATA ? 64 : number == SCL_MATRIX_DATA ? 9 : 18;
+  char *end = port.answer
+              + sprintf (port.answer, "\033*s%d%c", number,
+                         letter == 'R' ? 'p' : tolower (letter - 1));
+
+  port.asked[number] = 1;
+  if (number == port.unknown)
+    end += sprintf (end, "N");
+  else if (letter == 'U')
+    {
+      end += sprintf (end, "%dW", data);
+      memset (end, 1, (size_t) data);
+      end += data;
+    }
+  else if (number == SCL_MODEL)
+    end += sprintf (end, "5W6290A");
+  else if (number == SCL_ADF)
+    end += sprintf (end, "1V");
+  else if (number < SCL_ERRORS)
+    end += sprintf (end, "N");
+  else if (number == SCL_ERRORS)
+    end += sprintf (end, "%dV", port.error);
+  else
+    end += sprintf (end, "%dV",
+                    letter == 'L' ? 0 : letter == 'H' ? 2000 : 100);
+  port.answer_length = (size_t) (end - port.answer);
+}
+
+/* Counts the next transfer of a scanner that speaks SCL, and says whether it
+   fails.  */
+static int
+next_transfer_fails (void)
+{
+  int fails = ++port.transfers >= port.silent_from
+              && port.transfers <= port.silent_to;
+  port.failed += fails;
+  return fails;
 }
 
 SANE_Status __real_sanei_usb_write_bulk (SANE_Int, const SANE_Byte *,
@@ -1096,29 +1157,49 @@ __wrap_sanei_usb_write_bulk (SANE_Int dn, const SANE_Byte *data, size_t *size)
 
   if (!port.attached)
     return __real_sanei_usb_write_bulk (dn, data, size);
-  if (!port.speaks_scl)
-    return SANE_STATUS_IO_ERROR;
+  if (!port.speaks_scl || next_transfer_fails ())
+    {
+      *size = 0;
+      return SANE_STATUS_IO_ERROR;
+    }
   snprintf (text, sizeof text, "%.*s", (int) *size, (const char *) data);
   inquiry = strstr (text, "\033*s");
   if (inquiry && sscanf (inquiry, "\033*s%d%c", &number, &letter) == 2)
-    snprintf (port.answer, sizeof port.answer, "\033*s%d%c%s", number,
-              letter == 'R' ? 'p' : tolower (letter - 1),
-              scl_value (number, letter));
+    answer_inquiry (number, letter);
+  else if (sscanf (text, "\033*a%d%c", &number, &letter) == 2 && letter == 'D')
+    {
+      port.asked[number] = 1;
+      port.error |= number == port.unknown;
+    }
+  else if (strstr (text, "\033*oE"))
+    port.error = 0;
   return SANE_STATUS_GOOD;
 }
 
+/* The answer to an inquiry is lost when its read fails.  */
 SANE_Status __real_sanei_usb_read_bulk (SANE_Int, SANE_Byte *, size_t *);
 SANE_Status
 __wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *data, size_t *size)
 {
+  SANE_Status status = SANE_STATUS_GOOD;
+
   if (!port.attached)
     return __real_sanei_usb_read_bulk (dn, data, size);
-  if (!port.answer[0])
-    return SANE_STATUS_IO_ERROR;
-  *size = strnlen (port.answer, *size);
+  if (!port.speaks_scl || next_transfer_fails () || !port.answer_length)
+    {
+      port.answer_length = 0;
+      status = SANE_STATUS_IO_ERROR;
+    }
+  else if (port.empty_from > 0 && port.transfers >= port.empty_from)
+    {
+      port.answer_length = 0;
+      status = SANE_STATUS_EOF;
+    }
+  if (*size > port.answer_length)
+    *size = port.answer_length;
   memcpy (data, port.answer, *size);
-  port.answer[0] = '\0';
-  return SANE_STATUS_GOOD;
+  port.answer_length = 0;
+  return status;
 }
 
 SANE_Status __real_sanei_usb_control_msg (SANE_Int, SANE_Int, SANE_Int,
@@ -1223,6 +1304,19 @@ second_usb_handle_is_busy_until_the_first_closes (void)
   close (third.seen);
 }
 
+/* A descriptor with this NUMBER, which engine_open_usb closes.  The same device
+   node is behind each, so that the scanner has stayed attached.  */
+static int
+descriptor (int number)
+{
+  int fd = open ("/dev/null", O_RDWR);
+
+  if (fd < 0 || dup2 (fd, number) != number)
+    abort ();
+  close (fd);
+  return number;
+}
+
 /* Every Scan Job of an Engine process brings a new descriptor.  Whether the one
    before could open the scanner or not, and whatever its number was, each
    backend has to look for the scanner again and open it by its new name.  This
@@ -1260,14 +1354,10 @@ every_release_backend_looks_for_the_scanner_on_each_descriptor (void)
       port.most_opens = scanners[i].most_opens;
       for (j = 0; j < sizeof numbers / sizeof numbers[0]; j++)
         {
-          int fd = open ("/dev/null", O_RDWR);
           engine_handle *h;
 
-          if (fd < 0 || dup2 (fd, numbers[j]) != numbers[j])
-            abort ();
-          close (fd);
           port.opens = port.strays = 0;
-          if (engine_open_usb (scanners[i].backend, numbers[j], &h)
+          if (engine_open_usb (scanners[i].backend, descriptor (numbers[j]), &h)
               == SANE_STATUS_GOOD)
             engine_close (h);
           if (port.opens == 0 || port.strays > 0)
@@ -1281,6 +1371,172 @@ every_release_backend_looks_for_the_scanner_on_each_descriptor (void)
             }
         }
     }
+  port.attached = 0;
+}
+
+/* ---- what hp finds out of its scanner at the open -------------------------- */
+
+/* What a handle offers, in words.  */
+typedef char option_text[8192];
+
+static void
+describe_options (engine_handle *h, option_text text)
+{
+  FILE *out = fmemopen (text, sizeof (option_text), "w");
+  const SANE_Option_Descriptor *d;
+  SANE_Int i, j;
+
+  for (i = 0; (d = engine_get_option_descriptor (h, i)) != NULL; i++)
+    {
+      fprintf (out, "%s, size %d, cap %d:", d->name, d->size, d->cap);
+      if (d->constraint_type == SANE_CONSTRAINT_RANGE)
+        fprintf (out, " %d..%d", d->constraint.range->min,
+                 d->constraint.range->max);
+      if (d->constraint_type == SANE_CONSTRAINT_STRING_LIST)
+        for (j = 0; d->constraint.string_list[j]; j++)
+          fprintf (out, " %s", d->constraint.string_list[j]);
+      fprintf (out, "\n");
+    }
+  CHECK_EQ (fclose (out), 0);
+}
+
+static void
+attach_hp_scanner (void)
+{
+  attach_scanner (0x03f0, 0x0101);
+  port.speaks_scl = 1;
+}
+
+/* Opens hp's scanner on a descriptor of that NUMBER, describes what it offers
+   and closes it.  hp asks its scanner nothing while it knows it, which it does
+   after a good open on the same number.  */
+static SANE_Status
+open_hp (int number, option_text options)
+{
+  engine_handle *h;
+  SANE_Status status;
+
+  port.transfers = port.failed = 0;
+  port.answer_length = 0;
+  status = engine_open_usb ("hp", descriptor (number), &h);
+  options[0] = '\0';
+  if (status == SANE_STATUS_GOOD)
+    {
+      describe_options (h, options);
+      engine_close (h);
+    }
+  return status;
+}
+
+/* Opens hp's scanner, which answers again, on that NUMBER after an open that
+   went wrong as WHAT says, at transfer AT: it has to offer ALL.  */
+static void
+check_next_open (int number, const option_text all, const char *what, int at)
+{
+  option_text options;
+
+  port.silent_from = port.silent_to = port.empty_from = 0;
+  port.unknown = -1;
+  if (open_hp (number, options) != SANE_STATUS_GOOD
+      || strcmp (options, all) != 0)
+    {
+      fprintf (stderr, "the open after %s %d offers:\n%s", what, at, options);
+      failures++;
+    }
+}
+
+/* First for good, then for one transfer only, after which hp could go on and
+   offer less than its scanner has.  */
+static void
+hp_open_ends_with_an_error_when_its_scanner_falls_silent (void)
+{
+  option_text all, options;
+  int n, count, for_good;
+
+  attach_hp_scanner ();
+  CHECK_EQ (open_hp (40, all), SANE_STATUS_GOOD);
+  CHECK (strstr (all, "\nmirror-vertical,") != NULL);
+  count = port.transfers;
+  for (for_good = 1; for_good >= 0; for_good--)
+    for (n = 1; n <= count; n++)
+      {
+        int number = 40 + n % 2;
+
+        port.silent_from = n;
+        port.silent_to = for_good ? INT_MAX : n;
+        if (open_hp (number, options) == SANE_STATUS_GOOD || port.failed > 2)
+          {
+            fprintf (stderr, "silent at transfer %d%s: %d fail, offers:\n%s",
+                     n, for_good ? " and on" : "", port.failed, options);
+            failures++;
+          }
+        check_next_open (number, all, "silence at transfer", n);
+      }
+  port.attached = 0;
+}
+
+/* A scanner that is asked too early may send an empty answer, so it is not
+   silent.  hp goes on without the option, if it can.  */
+static void
+hp_opens_or_ends_with_an_error_when_answers_are_empty (void)
+{
+  option_text all, options;
+  SANE_Status status = SANE_STATUS_GOOD;
+  int n, count;
+
+  attach_hp_scanner ();
+  CHECK_EQ (open_hp (40, all), SANE_STATUS_GOOD);
+  count = port.transfers;
+  for (n = 1; n <= count; n++)
+    {
+      int number = 40 + n % 2;
+
+      port.empty_from = n;
+      status = open_hp (number, options);
+      if (status != SANE_STATUS_GOOD)
+        check_next_open (number, all, "empty answers from transfer", n);
+    }
+  CHECK_EQ (status, SANE_STATUS_GOOD); /* only the last answer was empty */
+  port.attached = 0;
+}
+
+/* A scanner that does not know what it is asked for says so, or has an error.
+   hp opens it without the option, unless it needs that for each scan.  A
+   scanner that cannot tell its errors does not open.  */
+static void
+hp_scanner_that_does_not_know_an_option_opens_without_it (void)
+{
+  static const int needed[] = {
+    SCL_ERRORS, 10323 /* resolution, across */, 10324 /* and down */,
+    10325 /* mode */, 10489 /* position, across */, 10490 /* and down */,
+  };
+  option_text all, options;
+  char asked[sizeof port.asked];
+  int id, opened = 0;
+  size_t i;
+
+  attach_hp_scanner ();
+  CHECK_EQ (open_hp (40, all), SANE_STATUS_GOOD);
+  memcpy (asked, port.asked, sizeof asked);
+  for (id = 0; id < (int) sizeof asked; id++)
+    if (asked[id])
+      {
+        SANE_Status status;
+        int can_open = 1;
+
+        for (i = 0; i < sizeof needed / sizeof needed[0]; i++)
+          can_open &= id != needed[i];
+        /* On another number than before, or hp knows the scanner already.  */
+        port.unknown = id;
+        status = open_hp (41 + opened % 2, options);
+        if ((status == SANE_STATUS_GOOD) != can_open)
+          {
+            fprintf (stderr, "without %d: status %d\n", id, status);
+            failures++;
+          }
+        opened++;
+      }
+  CHECK (opened > 50);
   port.attached = 0;
 }
 
@@ -1476,6 +1732,12 @@ static const struct
     second_usb_handle_is_busy_until_the_first_closes },
   { "every_release_backend_looks_for_the_scanner_on_each_descriptor",
     every_release_backend_looks_for_the_scanner_on_each_descriptor },
+  { "hp_open_ends_with_an_error_when_its_scanner_falls_silent",
+    hp_open_ends_with_an_error_when_its_scanner_falls_silent },
+  { "hp_opens_or_ends_with_an_error_when_answers_are_empty",
+    hp_opens_or_ends_with_an_error_when_answers_are_empty },
+  { "hp_scanner_that_does_not_know_an_option_opens_without_it",
+    hp_scanner_that_does_not_know_an_option_opens_without_it },
   { "log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page",
     log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page },
   { "log_message_is_one_whole_line_that_leaves_errno_alone",

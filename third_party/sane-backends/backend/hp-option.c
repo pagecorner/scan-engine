@@ -3499,6 +3499,15 @@ static HpOptionDescriptor hp_options[] = {
 
 
 
+/* Options that a scanner may lack, but that the backend uses without checking */
+static hp_bool_t
+hp_option_descriptor_isRequired (HpOptionDescriptor desc)
+{
+  return (   desc == SCAN_MODE || desc == SCAN_RESOLUTION
+          || desc == SCAN_TL_X || desc == SCAN_TL_Y
+          || desc == SCAN_BR_X || desc == SCAN_BR_Y );
+}
+
 /*
  * class HpOptSet
  */
@@ -3911,7 +3920,7 @@ sanei_hp_optset_new(HpOptSet * newp, HpScsi scsi, HpDevice dev)
 
       status = hp_option_descriptor_probe(desc, scsi, this,
 					  dev->data, &option);
-      if (UNSUPPORTED(status))
+      if (UNSUPPORTED(status) && !hp_option_descriptor_isRequired(desc))
 	  continue;
       if (FAILED(status))
 	{

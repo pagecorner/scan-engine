@@ -5,8 +5,8 @@
 add_executable(engine_host_test engine_host_test.c)
 target_compile_options(engine_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(engine_host_test PRIVATE engine Threads::Threads)
-# The test puts a scanner at the USB port and counts network sockets.
-foreach(function socket sanei_usb_init sanei_usb_exit sanei_usb_set_android_fd sanei_usb_scan_devices
+# The test puts a scanner at the USB port, for which the backends need not wait, and counts network sockets.
+foreach(function socket usleep sanei_usb_init sanei_usb_exit sanei_usb_set_android_fd sanei_usb_scan_devices
     sanei_usb_find_devices sanei_usb_attach_matching_devices sanei_usb_open sanei_usb_close
     sanei_usb_get_vendor_product sanei_usb_get_vendor_product_byname sanei_usb_control_msg
     sanei_usb_write_bulk sanei_usb_read_bulk)
@@ -37,6 +37,9 @@ foreach(name
     usb_open_without_an_fd_is_refused_and_leaves_usb_free
     second_usb_handle_is_busy_until_the_first_closes
     every_release_backend_looks_for_the_scanner_on_each_descriptor
+    hp_open_ends_with_an_error_when_its_scanner_falls_silent
+    hp_opens_or_ends_with_an_error_when_answers_are_empty
+    hp_scanner_that_does_not_know_an_option_opens_without_it
     log_holds_errors_of_the_engine_and_its_backends_and_nothing_of_a_page
     log_message_is_one_whole_line_that_leaves_errno_alone
     log_that_nobody_reads_never_holds_the_engine

@@ -109,6 +109,9 @@ struct hp_scsi_s
     int		fd;
     char      * devname;
 
+    hp_bool_t	opening;	/* see sanei_hp_scsi_set_opening() */
+    hp_bool_t	silent;
+
     /* Output buffering */
     hp_byte_t	buf[HP_SCSI_BUFSIZ];
     hp_byte_t *	bufp;
@@ -300,6 +303,7 @@ hp_nonscsi_write (HpScsi this, hp_byte_t *data, size_t len, HpConnect connect)
  SANE_Status status = SANE_STATUS_GOOD;
 
  if (len <= 0) return SANE_STATUS_GOOD;
+ if (this->silent) return SANE_STATUS_IO_ERROR;
 
  switch (connect)
  {
@@ -325,6 +329,9 @@ hp_nonscsi_write (HpScsi this, hp_byte_t *data, size_t len, HpConnect connect)
      n = -1;
      break;
  }
+
+ if (this->opening && ((n < 0) || FAILED(status)))
+   this->silent = 1;
 
  if (n == 0) return SANE_STATUS_EOF;
  else if (n < 0) return SANE_STATUS_IO_ERROR;
@@ -384,6 +391,11 @@ hp_nonscsi_read (HpScsi this, hp_byte_t *data, size_t *len, HpConnect connect,
    usleep (100*1000);  /* sleep 0.1 seconds */
    *len = save_len;    /* Restore value */
  }
+
+ /* An empty answer (EOF) is no silence: a scanner asked too early may send one */
+ if (   this->opening
+     && ((n < 0) || (FAILED(status) && (status != SANE_STATUS_EOF))))
+   this->silent = 1;
 
  if (n == 0) return SANE_STATUS_EOF;
  else if (n < 0) return SANE_STATUS_IO_ERROR;
@@ -708,6 +720,23 @@ const char *
 sanei_hp_scsi_devicename (HpScsi this)
 {
   return this->devname;
+}
+
+/* For a connection that only serves to open the device; of no effect for SCSI.
+ * After the first transfer that fails, nothing more is sent: each command fails
+ * at once. The probes go on even so, because they take a failure for a command
+ * that the scanner does not support. To such a command it answers, though, so
+ * whoever opens it has to ask sanei_hp_scsi_is_silent() in the end. */
+void
+sanei_hp_scsi_set_opening (HpScsi this)
+{
+  this->opening = 1;
+}
+
+hp_bool_t
+sanei_hp_scsi_is_silent (HpScsi this)
+{
+  return this->silent;
 }
 
 hp_bool_t

@@ -220,6 +220,9 @@ sanei_hp_device_support_probe (HpScsi scsi)
  return SANE_STATUS_GOOD;
 }
 
+/* The device that sanei_hp_device_probe_model() probed last */
+static char	*last_device = NULL;
+
 SANE_Status
 sanei_hp_device_probe_model (enum hp_device_compat_e *compat, HpScsi scsi,
                              int *model_num, const char **model_name)
@@ -248,7 +251,6 @@ sanei_hp_device_probe_model (enum hp_device_compat_e *compat, HpScsi scsi,
   int		i;
   char		buf[8];
   SANE_Status	status;
-  static char	*last_device = NULL;
   static enum hp_device_compat_e last_compat;
   static int    last_model_num = -1;
   static const char *last_model_name = "Model Unknown";
@@ -332,6 +334,7 @@ hp_nonscsi_device_new (HpDevice * newp, const char * devname, HpConnect connect)
     DBG(1, "%s: Can't open nonscsi device\n", devname);
     return SANE_STATUS_INVAL;	/* Can't open device */
   }
+  sanei_hp_scsi_set_opening (scsi);
 
   /* reset scanner; returns all parameters to defaults */
   if (FAILED( sanei_hp_scl_reset(scsi) ))
@@ -360,6 +363,8 @@ hp_nonscsi_device_new (HpDevice * newp, const char * devname, HpConnect connect)
       sanei_hp_device_support_probe (scsi);
       status = sanei_hp_optset_new(&(this->options), scsi, this);
   }
+  if (sanei_hp_scsi_is_silent (scsi))	/* Options are missing then */
+      status = SANE_STATUS_IO_ERROR;
   sanei_hp_scsi_destroy(scsi,1);
 
   if (!model_name) model_name = "ScanJet";
@@ -371,6 +376,8 @@ hp_nonscsi_device_new (HpDevice * newp, const char * devname, HpConnect connect)
     {
       DBG(1, "hp_nonscsi_device_new: %s: probe failed (%s)\n",
 	  devname, sane_strstatus(status));
+      free (last_device);	/* Forget its model, which may be wrong */
+      last_device = NULL;
       sanei_hp_data_destroy(this->data);
       sanei_hp_free((void *)this->sanedev.name);
       sanei_hp_free((void *)this->sanedev.model);
