@@ -192,6 +192,7 @@
 #define _E_NODATA           (_FIRST_ERR-12)
 #define _E_BUFFER_TOO_SMALL (_FIRST_ERR-13)
 #define _E_DATAREAD         (_FIRST_ERR-14)
+#define _E_NO_PAPER         (_FIRST_ERR-15)
 
 /************************ some structures ************************************/
 

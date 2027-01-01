@@ -549,6 +549,9 @@ reader_process( void *args )
 		if( _E_ABORT == (int)status )
 			return SANE_STATUS_CANCELLED;
 
+		if( _E_NO_PAPER == (int)status )
+			return SANE_STATUS_NO_DOCS;
+
 		if( lerrn == EBUSY )
 			return SANE_STATUS_DEVICE_BUSY;
 

@@ -66,6 +66,14 @@
 
 static int failures;
 
+static atomic_int seconds_left; /* until the run is taken to hang */
+
+static void
+give_the_next_scans_time (void)
+{
+  seconds_left = 10;
+}
+
 #define CHECK_EQ(actual, expected)                                         \
   do                                                                       \
     {                                                                      \
@@ -94,6 +102,8 @@ int __real_close (int);
 int __wrap_close (int);
 int __real_fstat (int, struct stat *);
 int __wrap_fstat (int, struct stat *);
+int __real_gettimeofday (struct timeval *, void *);
+int __wrap_gettimeofday (struct timeval *, void *);
 
 static void
 wait_a_millisecond (void)
@@ -105,7 +115,7 @@ wait_a_millisecond (void)
 static enum place
 {
   NOWHERE,
-  IN_THE_CALIBRATION, /* its first transfer of image data */
+  IN_THE_CALIBRATION, /* its first transfer of image data, or a later one */
   WHILE_THE_LAMP_WARMS_UP,
   IN_THE_PAGE, /* its first transfer of image data */
   AT_THE_FULL_PIPE /* which holds it by itself */
@@ -136,6 +146,18 @@ __wrap_sleep (unsigned seconds)
   if (hold == WHILE_THE_LAMP_WARMS_UP)
     hold_the_reader ();
   return 0;
+}
+
+/* What the backend would have waited for the scanner.  The test takes no such time.  */
+static atomic_int seconds_spared;
+
+int
+__wrap_gettimeofday (struct timeval *time, void *zone)
+{
+  int result = __real_gettimeofday (time, zone);
+
+  time->tv_sec += seconds_spared;
+  return result;
 }
 
 /* A thread that begins late, as on a busy phone: only once the scan has been
@@ -226,6 +248,11 @@ static Plustek_Scanner *scanner;
 #define MISC_IO_REGISTER 0x59
 #define VERSION_REGISTER 0x69
 #define COMMAND_REGISTER 0x07
+#define PAPER_SENSOR 0x08 /* of the sheet-fed scanner below: an input of its misc I/O */
+#define RESOLUTION_REGISTER 0x09
+#define LIGHT_REGISTER 0x29 /* 0 for off */
+#define STEPS_REGISTER 0x4a
+#define GO_ON 1 /* until it is stopped, which feeds the sheet out */
 #define GO_HOME 2
 #define SCAN 3
 #define GO_FORWARD 5
@@ -237,6 +264,8 @@ static struct
   int open_count;
   SANE_Byte registers[0x80];
   int at_home;
+  int position, destination; /* of the carriage, in steps of its motor from home */
+  enum { HAS_A_GLASS, HAS_NO_SHEET, HAS_A_SHEET } paper;
   int polls_to_arrival; /* of the command register, until the carriage is there */
   int runs;             /* SCAN commands so far */
   size_t image_bytes;   /* sent since the last one */
@@ -246,7 +275,12 @@ static struct
   int page_reads;       /* of the page's image data, asked for so far */
   int first_to_fail, last_to_fail; /* of them; their data is lost */
   int last_answered;    /* of the page's reads, before the chip falls silent */
-  int is_silent;        /* no transfer succeeds */
+  int calibration_reads; /* of image data of the calibration, asked for since the count began */
+  int counts_register_reads; /* and of its registers */
+  int first_calibration_read_to_fail, last_calibration_read_to_fail; /* of them */
+  int calibration_read_to_hold; /* the first of them that waits for a cancel */
+  int looks_before_silence; /* at the paper sensor without a sheet; 0 for no limit */
+  int is_silent;        /* no transfer succeeds, each within its time limit */
   int set_up_fails;     /* it does not take the page's settings */
   int failed_transfers;
   int writes;           /* of registers, so far */
@@ -330,17 +364,34 @@ __wrap_sanei_usb_get_vendor_product (SANE_Int dn, SANE_Word *vendor,
   return SANE_STATUS_GOOD;
 }
 
+static int
+moves_the_carriage (int command)
+{
+  return command == GO_HOME || command == GO_FORWARD || command == GO_BACKWARD;
+}
+
 static void
 write_register (int address, SANE_Byte value)
 {
+  int steps, before = chip.registers[address];
+
   chip.registers[address] = value;
   chip.writes++;
   if (address != COMMAND_REGISTER)
     return;
-  if (value == GO_HOME || value == GO_FORWARD || value == GO_BACKWARD)
-    chip.polls_to_arrival = 2; /* the first one checks the command itself */
+  if (moves_the_carriage (before)) /* and has not arrived */
+    chip.position = (chip.position + chip.destination) / 2;
+  if (moves_the_carriage (value))
+    {
+      chip.polls_to_arrival = 2; /* the first one checks the command itself */
+      steps = chip.registers[STEPS_REGISTER] << 8 | chip.registers[STEPS_REGISTER + 1];
+      chip.destination = value == GO_HOME ? 0
+                         : chip.position + (value == GO_FORWARD ? steps : -steps);
+    }
   if (value == GO_FORWARD || value == SCAN)
     chip.at_home = 0;
+  if (value == GO_ON && chip.paper == HAS_A_SHEET)
+    chip.paper = HAS_NO_SHEET;
   if (value == SCAN)
     {
       chip.runs++;
@@ -358,6 +409,57 @@ reads_the_page (void)
          && (scanner->hw->scanning.dwFlag & SCANFLAG_Scanning) != 0;
 }
 
+/* The reader calibrates the scanner.  */
+static int
+calibrates (void)
+{
+  return scanner && scanner->scanning && !scanner->hw->scanning.fCalibrated;
+}
+
+/* Some models have a dark strip next to the white one, and leave their light on.  */
+static int
+stands_at_a_dark_strip (void)
+{
+  return calibrates () && scanner->hw->usbDev.pSource->DarkShadOrgY > 0
+         && chip.position == scanner->hw->usbDev.pSource->DarkShadOrgY
+                             * scanner->hw->usbDev.HwSetting.wMotorDpi / 300;
+}
+
+/* What the chip is asked for now is one of the calibration's reads that are counted.  */
+static int
+reads_for_the_calibration (void)
+{
+  return calibrates () && (chip.address == 0 || chip.counts_register_reads);
+}
+
+/* What the scanner has been sent for the page between its calibration and its image data:
+   the settings, the corrections for each pixel, which the calibration gives, and last the
+   place from which the page begins.  */
+static struct
+{
+  size_t size;
+  SANE_Byte bytes[100000];
+} page_settings;
+
+static void
+note_page_settings (const SANE_Byte *buffer, size_t size)
+{
+  if (!scanner || !scanner->scanning || !scanner->hw->scanning.fCalibrated
+      || (scanner->hw->scanning.dwFlag & SCANFLAG_Scanning) != 0)
+    return;
+  if (page_settings.size + size > sizeof page_settings.bytes)
+    abort ();
+  memcpy (page_settings.bytes + page_settings.size, buffer, size);
+  page_settings.size += size;
+  if (buffer[1] == COMMAND_REGISTER && buffer[4] == SCAN)
+    {
+      if (page_settings.size + sizeof chip.position > sizeof page_settings.bytes)
+        abort ();
+      memcpy (page_settings.bytes + page_settings.size, &chip.position, sizeof chip.position);
+      page_settings.size += sizeof chip.position;
+    }
+}
+
 /* A write to ADDRESS brings the settings of the page: they go out as one block
    when the calibration is over and the page has not begun.  */
 static int
@@ -373,7 +475,11 @@ sets_the_page_up (int address, size_t size)
 static int
 transfer_fails (int fails)
 {
-  fails = fails || chip.is_silent;
+  if (chip.is_silent)
+    {
+      fails = 1;
+      seconds_spared += 30;
+    }
   chip.failed_transfers += fails;
   return fails;
 }
@@ -385,16 +491,26 @@ read_register (int address)
 
   switch (address)
     {
-    case 0x00: /* image data, bright enough for a white strip */
-      return (SANE_Byte) (0x80 + chip.image_bytes++ % 101
+    case 0x00: /* image data, dark and other at each resolution, or bright enough for a
+                  white strip and other at each place */
+      if (chip.registers[LIGHT_REGISTER] == 0 || stands_at_a_dark_strip ())
+        return chip.image_bytes++ % 2 ? chip.registers[RESOLUTION_REGISTER] : 2;
+      return (SANE_Byte) (0x80 + chip.image_bytes++ % 101 + chip.position % 7
                           + (chip.lamp_is_cold && chip.runs % 2 ? 20 : 0));
     case 0x01: /* how much image data there is */
       return *command == SCAN && ++chip.answers > chip.late_answers ? 100 : 0;
-    case 0x02: /* the home sensor */
-      return (SANE_Byte) chip.at_home;
+    case 0x02: /* the sensors for home and, when sheets are fed, for paper */
+      if (chip.paper == HAS_NO_SHEET)
+        {
+          seconds_spared++;
+          if (chip.looks_before_silence > 0 && --chip.looks_before_silence == 0)
+            chip.is_silent = 1;
+        }
+      return (SANE_Byte) (chip.at_home | (chip.paper == HAS_A_SHEET ? PAPER_SENSOR : 0));
     case COMMAND_REGISTER:
       if (*command != 0 && *command != SCAN && chip.polls_to_arrival-- == 0)
         {
+          chip.position = chip.destination;
           chip.at_home = *command == GO_HOME;
           *command = 0;
         }
@@ -421,10 +537,15 @@ __wrap_sanei_usb_write_bulk (SANE_Int dn, const SANE_Byte *buffer,
   chip.address = buffer[1];
   chip.increment = buffer[0] >> 1;
   if (!(buffer[0] & 1))
-    for (i = 4; i < *size; i++, chip.address += chip.increment)
-      write_register (chip.address, buffer[i]);
+    {
+      note_page_settings (buffer, *size);
+      for (i = 4; i < *size; i++, chip.address += chip.increment)
+        write_register (chip.address, buffer[i]);
+    }
   else if (reads_the_page ())
     chip.page_reads++;
+  else if (reads_for_the_calibration ())
+    chip.calibration_reads++;
   return SANE_STATUS_GOOD;
 }
 
@@ -435,12 +556,17 @@ __wrap_sanei_usb_read_bulk (SANE_Int dn, SANE_Byte *buffer, size_t *size)
   size_t i;
 
   (void) dn;
-  if (chip.address == 0 && hold == (page ? IN_THE_PAGE : IN_THE_CALIBRATION))
+  if (chip.address == 0 && hold == (page ? IN_THE_PAGE : IN_THE_CALIBRATION)
+      && (page || chip.calibration_reads >= chip.calibration_read_to_hold))
     hold_the_reader ();
-  if (transfer_fails (page && chip.page_reads >= chip.first_to_fail
-                      && chip.page_reads <= chip.last_to_fail))
+  if (transfer_fails ((page && chip.page_reads >= chip.first_to_fail
+                       && chip.page_reads <= chip.last_to_fail)
+                      || (reads_for_the_calibration ()
+                          && chip.calibration_reads >= chip.first_calibration_read_to_fail
+                          && chip.calibration_reads <= chip.last_calibration_read_to_fail)))
     {
-      chip.image_bytes += *size;
+      if (chip.address == 0)
+        chip.image_bytes += *size;
       return SANE_STATUS_IO_ERROR;
     }
   if (chip.longest_read && *size > chip.longest_read)
@@ -463,8 +589,9 @@ carriage_goes_home (void)
 /* ---- a scanner ------------------------------------------------------------------ */
 
 #define LIDE_20 0x04a9, 0x220d /* LEDs, which need no time to warm up */
-#define LIDE_30 0x04a9, 0x220e
+#define LIDE_30 0x04a9, 0x220e /* and a dark strip to calibrate with */
 #define PERFECTION_1260 0x04b8, 0x011d /* a lamp */
+#define TRAVELSCAN_464 0x0a82, 0x4600 /* feeds sheets */
 
 /* The device node that a descriptor of the scanner leads to.  As the system does,
    each attach makes a new one, whose inode number no earlier one had.  */
@@ -577,11 +704,22 @@ fail_reads (int first, int last)
   chip.failed_transfers = 0;
 }
 
+/* The same for the reads of the calibration, in the next scan.  */
+static void
+fail_calibration_reads (int first, int last)
+{
+  chip.calibration_reads = 0;
+  chip.first_calibration_read_to_fail = first;
+  chip.last_calibration_read_to_fail = last;
+  chip.failed_transfers = 0;
+}
+
 /* The scanner works again.  */
 static void
 let_nothing_fail (void)
 {
   fail_reads (0, 0);
+  fail_calibration_reads (0, 0);
   chip.last_answered = chip.is_silent = chip.set_up_fails = 0;
 }
 
@@ -593,9 +731,11 @@ static SANE_Parameters params;  /* and what the backend said of it */
 static SANE_Status
 scan_page (size_t *bytes)
 {
-  SANE_Status status = sane_start (scanner);
+  SANE_Status status;
   SANE_Int length = 0;
 
+  page_settings.size = 0; /* before the reader begins */
+  status = sane_start (scanner);
   sane_get_parameters (scanner, &params);
   for (*bytes = 0; status == SANE_STATUS_GOOD; *bytes += (size_t) length)
     status = sane_read (scanner, page + *bytes, (SANE_Int) (sizeof page - *bytes),
@@ -899,6 +1039,199 @@ page_that_cannot_be_set_up_ends_with_an_error (void)
   close_scanner ();
 }
 
+/* Each read of image data of the calibration in turn, of a scanner with LEDs and of one
+   with a lamp.  The backend measures the speed of USB at the first scan only, so the
+   reads of that test are not among them.  */
+static void
+page_ends_with_an_error_when_a_read_of_its_calibration_fails (void)
+{
+  static const SANE_Word scanners[][2] = { { LIDE_20 }, { PERFECTION_1260 } };
+  size_t i;
+  int reads, n;
+
+  for (i = 0; i < 2; i++)
+    {
+      open_scanner (scanners[i][0], scanners[i][1]);
+      scan_whole_page ();
+      fail_calibration_reads (0, 0);
+      check_page_ends (params.lines, SANE_STATUS_EOF);
+      reads = chip.calibration_reads;
+      CHECK_EQ (reads > 0, 1);
+      for (n = 1; n <= reads; n++)
+        {
+          fail_calibration_reads (n, n);
+          check_page_fails_after (0);
+          CHECK_EQ (chip.failed_transfers, 1);
+          check_scanner_recovers ();
+        }
+      close_scanner ();
+    }
+}
+
+/* As in the first scan after the backend has found the scanner.  */
+static void
+measure_the_speed_of_usb_anew (void)
+{
+  scanner->hw->transferRate = DEFAULT_RATE;
+}
+
+/* A page that ended with STATUS after so many BYTES is whole, and the scanner was sent the
+   GOOD_SETTINGS for it.  READ is the one that failed, for the message.  */
+static void
+check_page_is_as_good (int read, SANE_Status status, size_t bytes,
+                       const SANE_Byte *good_settings, size_t good_size)
+{
+  int before = failures;
+
+  CHECK_EQ (status, SANE_STATUS_EOF);
+  CHECK_EQ (bytes, params.lines * params.bytes_per_line);
+  CHECK_EQ (page_settings.size, good_size);
+  CHECK_EQ (memcmp (page_settings.bytes, good_settings, good_size) == 0, 1);
+  if (failures > before)
+    fprintf (stderr, "after read %d of the calibration failed\n", read);
+}
+
+/* As a scan leaves it that ended in its calibration.  */
+static void
+leave_the_carriage_out (void)
+{
+  chip.at_home = 0;
+  chip.position = 100;
+}
+
+/* Each read of the calibration in turn, of image data or of a register.  Either the page
+   ends with an error before its first row, or it is whole and the scanner has been set up
+   for it as for any other page.  So it is for the page after that one.  */
+static void
+fail_each_read_of_the_calibration_in_turn (SANE_Word vendor, SANE_Word product)
+{
+  static SANE_Byte good_settings[sizeof page_settings.bytes];
+  SANE_Word height = SANE_FIX (5);
+  size_t good_size, bytes;
+  int reads, n;
+  SANE_Status status;
+
+  open_scanner (vendor, product);
+  set_option (OPT_BR_Y, &height);
+  chip.counts_register_reads = 1;
+  scan_whole_page (); /* the first one after the open sets some registers in its own way */
+  fail_calibration_reads (0, 0);
+  measure_the_speed_of_usb_anew ();
+  leave_the_carriage_out ();
+  scan_whole_page ();
+  reads = chip.calibration_reads;
+  good_size = page_settings.size;
+  memcpy (good_settings, page_settings.bytes, good_size);
+  for (n = 1; n <= reads; n++)
+    {
+      give_the_next_scans_time ();
+      measure_the_speed_of_usb_anew ();
+      leave_the_carriage_out ();
+      fail_calibration_reads (n, n);
+      status = scan_page (&bytes);
+      CHECK_EQ (chip.failed_transfers, 1);
+      sane_cancel (scanner);
+      if (status == SANE_STATUS_IO_ERROR)
+        CHECK_EQ (bytes, 0);
+      else
+        check_page_is_as_good (n, status, bytes, good_settings, good_size);
+      fail_calibration_reads (0, 0);
+      status = scan_page (&bytes);
+      check_page_is_as_good (n, status, bytes, good_settings, good_size);
+    }
+  close_scanner ();
+}
+
+static void
+page_does_not_suffer_from_a_failed_read_of_a_calibration_with_leds (void)
+{
+  fail_each_read_of_the_calibration_in_turn (LIDE_20);
+}
+
+static void
+page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_dark_strip (void)
+{
+  fail_each_read_of_the_calibration_in_turn (LIDE_30);
+}
+
+static void
+page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_lamp (void)
+{
+  fail_each_read_of_the_calibration_in_turn (PERFECTION_1260);
+}
+
+/* A scanner that sends no more image data costs one transfer that runs into its time
+   limit, and one more when it begins in the speed test, without which the scan goes on.  */
+static void
+calibration_ends_within_two_usb_time_limits_of_a_read_that_fails (void)
+{
+  int reads, n;
+
+  open_scanner (LIDE_20);
+  scan_whole_page ();
+  reads = chip.calibration_reads;
+  for (n = 1; n <= reads; n++)
+    {
+      measure_the_speed_of_usb_anew ();
+      fail_calibration_reads (n, EVERY_LATER_ONE);
+      check_page_fails_after (0);
+      CHECK_EQ (chip.failed_transfers, n <= 3 ? 2 : 1);
+      check_scanner_recovers ();
+    }
+  close_scanner ();
+}
+
+/* A calibration that is cancelled at a read of image data does not count as one that has
+   failed there: each read in turn, those of the speed test too.  */
+static void
+cancel_at_any_read_of_the_calibration_says_cancelled (void)
+{
+  SANE_Byte buffer[1000];
+  SANE_Int length;
+  int reads, n;
+
+  open_scanner (LIDE_20);
+  scan_whole_page ();
+  reads = chip.calibration_reads;
+  for (n = 1; n <= reads; n++)
+    {
+      measure_the_speed_of_usb_anew ();
+      chip.calibration_reads = 0;
+      chip.calibration_read_to_hold = n;
+      cancel_at (IN_THE_CALIBRATION);
+      CHECK_EQ (chip.calibration_reads, n);
+      CHECK_EQ (sane_read (scanner, buffer, sizeof buffer, &length), SANE_STATUS_CANCELLED);
+      CHECK_EQ (length, 0);
+      check_page_ends (params.lines, SANE_STATUS_EOF);
+    }
+  close_scanner ();
+}
+
+/* The backend waits for a sheet, then says that there is none.  With one the next page is
+   whole.  */
+static void
+sheet_fed_scanner_without_a_sheet_says_so (void)
+{
+  size_t bytes;
+  int again;
+
+  open_scanner (TRAVELSCAN_464);
+  for (again = 0; again < 2; again++)
+    {
+      chip.paper = HAS_NO_SHEET;
+      CHECK_EQ (scan_page (&bytes), SANE_STATUS_NO_DOCS);
+      CHECK_EQ (bytes, 0);
+      sane_cancel (scanner);
+      check_reader_is_gone ();
+      chip.paper = HAS_A_SHEET;
+      scan_whole_page ();
+      CHECK_EQ (chip.paper, HAS_NO_SHEET);
+    }
+  chip.looks_before_silence = 9; /* then it does not say that there is none */
+  check_page_fails_after (0);
+  close_scanner ();
+}
+
 /* A frontend may ask for more after it has cancelled.  */
 static void
 reading_on_after_a_cancel_says_cancelled (void)
@@ -1155,6 +1488,20 @@ static const struct
     page_ends_when_the_scanner_falls_silent },
   { "page_that_cannot_be_set_up_ends_with_an_error",
     page_that_cannot_be_set_up_ends_with_an_error },
+  { "page_ends_with_an_error_when_a_read_of_its_calibration_fails",
+    page_ends_with_an_error_when_a_read_of_its_calibration_fails },
+  { "page_does_not_suffer_from_a_failed_read_of_a_calibration_with_leds",
+    page_does_not_suffer_from_a_failed_read_of_a_calibration_with_leds },
+  { "page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_dark_strip",
+    page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_dark_strip },
+  { "page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_lamp",
+    page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_lamp },
+  { "calibration_ends_within_two_usb_time_limits_of_a_read_that_fails",
+    calibration_ends_within_two_usb_time_limits_of_a_read_that_fails },
+  { "cancel_at_any_read_of_the_calibration_says_cancelled",
+    cancel_at_any_read_of_the_calibration_says_cancelled },
+  { "sheet_fed_scanner_without_a_sheet_says_so",
+    sheet_fed_scanner_without_a_sheet_says_so },
   { "reading_on_after_a_cancel_says_cancelled",
     reading_on_after_a_cancel_says_cancelled },
   { "scan_job_after_an_open_that_failed_gives_its_page",
@@ -1172,8 +1519,6 @@ static const struct
   { "scan_job_on_a_scanner_that_stayed_attached_leaves_it_as_it_is",
     scan_job_on_a_scanner_that_stayed_attached_leaves_it_as_it_is },
 };
-
-static atomic_int seconds_left;
 
 /* Ends a run that hangs.  The backend uses the process's alarm itself.  */
 static void *
@@ -1194,7 +1539,7 @@ main (int argc, char **argv)
   int ran = 0;
 
   signal (SIGPIPE, SIG_IGN); /* as the Engine */
-  seconds_left = 10;
+  give_the_next_scans_time ();
   if (pthread_create (&watchdog, NULL, watch, NULL) != 0)
     abort ();
 
@@ -1202,7 +1547,7 @@ main (int argc, char **argv)
     if (argc < 2 || strcmp (argv[1], tests[i].name) == 0)
       {
         int before = failures;
-        seconds_left = 10;
+        give_the_next_scans_time ();
         tests[i].run ();
         printf ("%s %s\n", failures == before ? "PASS" : "FAIL",
                 tests[i].name);

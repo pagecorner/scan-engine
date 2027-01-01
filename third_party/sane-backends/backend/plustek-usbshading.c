@@ -1627,9 +1627,8 @@ static SANE_Bool usb_AdjustDarkShading( Plustek_Device *dev )
 		usb_switchLamp( dev, SANE_FALSE );
 	}
 
-	usb_SetScanParameters( dev, &m_ScanParam );
-
-	if((!usb_ScanBegin(dev, SANE_FALSE)) ||
+	if((!usb_SetScanParameters( dev, &m_ScanParam )) ||
+	   (!usb_ScanBegin(dev, SANE_FALSE)) ||
 	   (!usb_ScanReadImage(dev,scanbuf, m_ScanParam.Size.dwPhyBytes)) ||
 	   (!usb_ScanEnd( dev ))) {
 
@@ -2350,18 +2349,18 @@ usb_SpeedTest( Plustek_Device *dev )
 	for( i = 0; i < _TLOOPS ; i++ ) {
 
 		if( !usb_SetScanParameters( dev, &m_ScanParam ))
-			return SANE_FALSE;
+			break;
 
-		if( !usb_ScanBegin( dev, SANE_FALSE )) {
-			DBG( _DBG_ERROR, "usb_SpeedTest() failed\n" );
-			return SANE_FALSE;
-		}
+		if( !usb_ScanBegin( dev, SANE_FALSE ))
+			break;
+
 		if (!usb_IsDataAvailableInDRAM( dev ))
-			return SANE_FALSE;
+			break;
 
 		m_fFirst = SANE_FALSE;
 		gettimeofday( &start, NULL );
-		usb_ScanReadImage( dev, scanbuf, m_ScanParam.Size.dwPhyBytes );
+		if( !usb_ScanReadImage( dev, scanbuf, m_ScanParam.Size.dwPhyBytes ))
+			break;
 		gettimeofday( &end, NULL );
 		usb_ScanEnd( dev );
 		s = (double)start.tv_sec * 1000000.0 + (double)start.tv_usec;
@@ -2371,6 +2370,16 @@ usb_SpeedTest( Plustek_Device *dev )
 			r += (e - s);
 		else
 			r += (s - e);
+	}
+
+	/* the scan does not need the speed, but the rate that is set for the
+	 * test must not stay: it changes the clock of this scan and of all later
+	 * ones
+	 */
+	if( i < _TLOOPS ) {
+		DBG( _DBG_ERROR, "usb_SpeedTest() failed\n" );
+		dev->transferRate = DEFAULT_RATE;
+		return SANE_FALSE;
 	}
 
 	tr = ((double)m_ScanParam.Size.dwPhyBytes * _TLOOPS * 1000000.0)/r;
@@ -2963,12 +2972,14 @@ usb_DoCalibration( Plustek_Device *dev )
 	if( _IS_PLUSTEKMOTOR(hw->motorModel)) {
 		if( hw->motorModel != MODEL_Tokyo600 ) {
 			usb_ModuleMove  ( dev, MOVE_Forward, hw->wMotorDpi / 5 );
-			usb_ModuleToHome( dev, SANE_TRUE );
+			if( !usb_ModuleToHome( dev, SANE_TRUE ))
+				return _E_LAMP_NOT_IN_POS;
 		}
 	} else {
 		usb_ModuleMove( dev, MOVE_Forward, 10 );
 		usleep( 1500 );
-		usb_ModuleToHome( dev, SANE_TRUE );
+		if( !usb_ModuleToHome( dev, SANE_TRUE ))
+			return _E_LAMP_NOT_IN_POS;
 	}
 
 	if( scanning->sParam.bSource == SOURCE_ADF ) {

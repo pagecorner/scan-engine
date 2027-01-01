@@ -87,11 +87,12 @@ add_executable(plustek_reader_test plustek_reader_test.c)
 target_include_directories(plustek_reader_test SYSTEM PRIVATE ${SANE}/backend)
 target_compile_options(plustek_reader_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(plustek_reader_test PRIVATE engine sane_common)
-# The test puts a scanner at the USB port, whose waits take no time, lets the reader thread begin
-# late, counts how often each end of the pipe is closed, and hides what a descriptor leads to.
+# The test puts a scanner at the USB port, whose waits take no time and put the clock forward, lets the
+# reader thread begin late, counts how often each end of the pipe is closed, and hides what a descriptor
+# leads to.
 foreach(function sanei_usb_init sanei_usb_set_android_fd sanei_usb_scan_devices sanei_usb_find_devices
     sanei_usb_open sanei_usb_close sanei_usb_get_vendor_product sanei_usb_write_bulk sanei_usb_read_bulk
-    pthread_create usleep sleep pipe close fstat)
+    pthread_create usleep sleep gettimeofday pipe close fstat)
   target_link_options(plustek_reader_test PRIVATE LINKER:--wrap=${function})
 endforeach()
 
@@ -111,6 +112,13 @@ foreach(name
     page_ends_within_one_usb_time_limit_of_a_read_that_fails
     page_ends_when_the_scanner_falls_silent
     page_that_cannot_be_set_up_ends_with_an_error
+    page_ends_with_an_error_when_a_read_of_its_calibration_fails
+    page_does_not_suffer_from_a_failed_read_of_a_calibration_with_leds
+    page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_dark_strip
+    page_does_not_suffer_from_a_failed_read_of_a_calibration_with_a_lamp
+    calibration_ends_within_two_usb_time_limits_of_a_read_that_fails
+    cancel_at_any_read_of_the_calibration_says_cancelled
+    sheet_fed_scanner_without_a_sheet_says_so
     reading_on_after_a_cancel_says_cancelled
     scan_job_after_an_open_that_failed_gives_its_page
     scan_job_on_a_descriptor_of_another_number_gives_its_page

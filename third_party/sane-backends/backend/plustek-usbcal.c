@@ -158,10 +158,12 @@ cano_PrepareToReadBlackCal( Plustek_Device *dev )
 		 */
 		if( dev->usbDev.pSource->DarkShadOrgY >= 0 ) {
 
-			if( !usb_IsSheetFedDevice(dev))
-				usb_ModuleToHome( dev, SANE_TRUE );
-			usb_ModuleMove  ( dev, MOVE_Forward,
-			                       (u_long)dev->usbDev.pSource->DarkShadOrgY );
+			if( !usb_IsSheetFedDevice(dev) &&
+			    !usb_ModuleToHome( dev, SANE_TRUE ))
+				return _E_LAMP_NOT_IN_POS;
+			if( !usb_ModuleMove( dev, MOVE_Forward,
+			                     (u_long)dev->usbDev.pSource->DarkShadOrgY ))
+				return _E_LAMP_NOT_IN_POS;
 			dev->usbDev.a_bRegs[0x45] &= ~0x10;
 			strip_state = 0;
 
@@ -959,14 +961,18 @@ cano_AdjustDarkShading( Plustek_Device *dev, u_short cal_dpi )
 	sprintf( tmp, "fine-dark.raw" );
 	dumpPicInit(&m_ScanParam, tmp);
 
-	usb_SetScanParameters( dev, &m_ScanParam );
-	if( usb_ScanBegin( dev, SANE_FALSE ) &&
+	if( usb_SetScanParameters( dev, &m_ScanParam ) &&
+	    usb_ScanBegin( dev, SANE_FALSE ) &&
 	    usb_ScanReadImage( dev, scanbuf, m_ScanParam.Size.dwTotalBytes)) {
 
 		dumpPic(tmp, (u_char*)scanbuf, m_ScanParam.Size.dwTotalBytes, 0);
 
 		if(usb_HostSwap())
 			usb_Swap((u_short *)scanbuf, m_ScanParam.Size.dwTotalBytes);
+	} else {
+		/* the buffer still holds what was read before, with the light on */
+		DBG( _DBG_ERROR, "cano_AdjustDarkShading() failed\n" );
+		return SANE_FALSE;
 	}
 	if (!usb_ScanEnd( dev )){
 		DBG( _DBG_ERROR, "cano_AdjustDarkShading() failed\n" );
@@ -1360,10 +1366,10 @@ cano_DoCalibration( Plustek_Device *dev )
 	cano_LampOnAfterCalibration(dev);
 	strip_state = 0;
 
-	/* home the sensor after calibration
+	/* home the sensor after calibration, the page is measured from there
 	 */
-	if( !usb_IsSheetFedDevice(dev))
-		usb_ModuleToHome( dev, SANE_TRUE );
+	if( !usb_IsSheetFedDevice(dev) && !usb_ModuleToHome( dev, SANE_TRUE ))
+		return SANE_FALSE;
 	scan->fCalibrated = SANE_TRUE;
 
 	DBG( _DBG_INFO, "cano_DoCalibration() done\n" );

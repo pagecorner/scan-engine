@@ -681,7 +681,7 @@ usb_ModuleToHome( Plustek_Device *dev, SANE_Bool fWait )
 
 	/* Check if merlin is ready for setting command */
 	usbio_WriteReg( dev->fd, 0x58, hw->bReg_0x58 );
-	usbio_ReadReg ( dev->fd, 2, &value );
+	_UIO( usbio_ReadReg( dev->fd, 2, &value ));
 	if( value & 1 ) {
 		dev->usbDev.fModFirstHome = SANE_FALSE;
 		return SANE_TRUE;
@@ -1506,10 +1506,10 @@ usb_SensorStatus( Plustek_Device *dev )
 	_UIO( usbio_ReadReg( dev->fd, 0x7, &value ));
 
 	if( !(value & 2)) {
-		usb_ModuleToHome( dev, SANE_FALSE );
+		return usb_ModuleToHome( dev, SANE_FALSE );
 	}
 
-	return SANE_FALSE;
+	return SANE_TRUE;
 }
 
 /**

@@ -1139,8 +1139,8 @@ usbDev_Prepare( Plustek_Device *dev, SANE_Byte *buf )
 	/* check the current position of the sensor and move it back
 	 * to it's home position if necessary...
 	 */
-	if( !usb_IsSheetFedDevice(dev))
-		usb_SensorStatus( dev );
+	if( !usb_IsSheetFedDevice(dev) && !usb_SensorStatus( dev ))
+		return _E_DATAREAD;
 
 	/* CIS devices need special handling... */
 	if( usb_IsCISDevice(dev)) {
@@ -1165,7 +1165,11 @@ usbDev_Prepare( Plustek_Device *dev, SANE_Byte *buf )
 
 	if( SANE_TRUE != result ) {
 		DBG( _DBG_ERROR, "calibration failed!!!\n" );
-		return _E_ABORT;
+
+		/* it ends in the same way when it is cancelled and when the scanner
+		 * fails: only a cancel sends the signal
+		 */
+		return usb_IsEscPressed() ? _E_ABORT : _E_DATAREAD;
 	}
 
 	if( dev->adj.cacheCalData )
@@ -1354,6 +1358,14 @@ usbDev_Prepare( Plustek_Device *dev, SANE_Byte *buf )
 
 		if( !usb_ScanBegin( dev,
 			(scan->dwFlag&SCANFLAG_StillModule) ? SANE_FALSE:SANE_TRUE)) {
+
+			u_char value;
+
+			/* a sheet-fed device has waited there for something to scan */
+			if( usb_IsSheetFedDevice(dev) &&
+			    SANE_STATUS_GOOD == usbio_ReadReg( dev->fd, 0x02, &value ) &&
+			    !(value & _GET_PAPERSENSE_PORT(scaps->misc_io)))
+				return _E_NO_PAPER;
 
 			return _E_INTERNAL;
 		}
